@@ -25,10 +25,7 @@ static void test_ux_consistency(void) {
     timer_test_reset();
     micro.source = TIMER_SHORT_POMODORO; micro.phase = MICRO_WAIT_RESUME; micro.frozen_seconds = 1920;
     current_timer_mode = TIMER_MICRO_BREAK; settings.short_pomodoro_duration = 45;
-    CHECK(timer_ui_selection_locked(ID_MENU_IDLE_SHORT_POMODORO), "current frozen ready mode is disabled");
-    unsigned generation = timer_stage_generation;
-    choose_menu(ID_MENU_IDLE_SHORT_POMODORO);
-    CHECK(timer_stage_generation == generation && micro.frozen_seconds == 1920 && micro.source == TIMER_SHORT_POMODORO, "duplicate command cannot discard frozen focus");
+    CHECK(!timer_ui_selection_locked(ID_MENU_IDLE_SHORT_POMODORO), "explicit ready selection is always available");
     TimerUiView preview = fs_preview_timer(0);
     CHECK(preview.mode == TIMER_SHORT_POMODORO && preview.seconds == 1920 && preview.state == TIMER_UI_READY, "focus preview retains actual frozen mode time and state");
     fs_apply_mode_preview(&view, preview);
@@ -42,6 +39,8 @@ static void test_ux_consistency(void) {
     CHECK(timer_ui_selection_locked(ID_MENU_DEFAULT_SHORT_BREAK) && !timer_ui_selection_locked(ID_MENU_DEFAULT_LONG_BREAK), "default break choices disable only selected value");
     choose_menu(ID_MENU_DEFAULT_LONG_POMODORO);
     CHECK(settings.default_pomodoro_is_long && micro.frozen_seconds == 1920, "duplicate default choice is harmless");
+    choose_menu(ID_MENU_IDLE_SHORT_POMODORO);
+    CHECK(micro.source==TIMER_NONE && timer_ui_resolve().seconds==45*60,"explicit ready selection discards frozen focus");
     g_data_location_mode = DATA_LOC_ONEDRIVE;
     CHECK(timer_ui_selection_locked(ID_MENU_DATA_LOC_ONEDRIVE) && !timer_ui_selection_locked(ID_MENU_DATA_LOC_CUSTOM), "current fixed location is disabled but custom target can change");
     timer_test_reset();

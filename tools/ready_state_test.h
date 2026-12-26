@@ -20,7 +20,7 @@ static void test_ready_states(void) {
     CHECK(ready.mode == TIMER_MICRO_BREAK && ready.state == TIMER_UI_READY && ready.seconds == 60 && remaining_seconds == 1800, "micro due presents its preset while main time is retained");
     CHECK(timer_ui_can_start() && !timer_ui_can_pause() && !timer_ui_can_end(), "all ready states expose only start");
     refresh_timer_icon_by_state(g_main_hwnd);
-    CHECK(!wcscmp(last_text, L"\u25BA"), "micro ready uses the same idle tray icon as other modes");
+    CHECK(!wcscmp(last_text, L"Ⅱ30"), "micro ready retains frozen parent in tray");
     timer_primary_action(g_main_hwnd); timer_advance_seconds(g_main_hwnd, 10); timer_stop_action(g_main_hwnd);
     ready = timer_ui_resolve();
     CHECK(ready.mode == TIMER_SHORT_POMODORO && ready.seconds == 1800 && ready.state == TIMER_UI_READY && !is_running, "early micro end does not auto-run focus");
@@ -38,8 +38,10 @@ static void test_ready_states(void) {
     timer_primary_action(g_main_hwnd); timer_advance_seconds(g_main_hwnd, 63);
     CHECK(is_overtime && timer_ui_can_end(), "expired micro overtime has an end operation");
     choose_menu(ID_MENU_PAUSE_RESUME); choose_menu(ID_MENU_STOP);
-    ready = timer_ui_resolve();
-    CHECK(ready.mode == TIMER_SHORT_POMODORO && ready.seconds == 1800 && ready.state == TIMER_UI_READY && !is_overtime && !is_running, "paused micro overtime ends to frozen focus ready");
+    CHECK(is_overtime && is_running && !is_paused,"primary on paused overtime resumes without advancing");
+    timer_primary_action(g_main_hwnd);
+    CHECK(current_timer_mode==TIMER_SHORT_POMODORO && remaining_seconds==1800 && is_running && !is_overtime,
+        "second action continues frozen focus");
     choose_menu(ID_MENU_IDLE_CUSTOM);
     CHECK(micro.source == TIMER_NONE && timer_ui_resolve().mode == TIMER_CUSTOM && !is_running, "explicit ready mode choice abandons old context without starting");
     timer_test_reset();

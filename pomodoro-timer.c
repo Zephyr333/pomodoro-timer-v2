@@ -82,6 +82,9 @@
 #define ID_MENU_REPEAT_REMINDER 369
 #define ID_MENU_REPEAT_INTERVAL 370
 #define ID_MENU_RESTORE_SNAPSHOT 371
+#define ID_MENU_NO_IDLE 372
+#define ID_MENU_COMPLETE_EARLY 373
+#define MAX_TIMER_MINUTES (INT_MAX / 60)
 #define ID_REPEAT_REMINDER_TIMER 4009
 #define ID_STRONG_REMINDER_TIMER 4006
 #define ID_TIMER_CLOCK 4005
@@ -92,6 +95,7 @@
 #define WM_STATS_SAVE_FAILED (WM_APP + 112)
 #define WM_STATS_READ_FAILED (WM_APP + 113)
 #define WM_SETTINGS_RECOVERY_FAILED (WM_APP + 114)
+#define WM_STATS_SCAN_DONE (WM_APP + 115)
 #define ID_TOAST_ACTION 2001
 #define ID_TOAST_CLOSE 2002
 #define ID_TOAST_COLLAPSE 2003
@@ -347,6 +351,7 @@ typedef struct {
     int micro_break_duration_minutes;
     int enable_repeat_reminder;
     int repeat_reminder_interval_minutes;
+    int no_idle;
 } TimerSettings;
 
 typedef enum {
@@ -527,7 +532,13 @@ static int import_data_from_folder(HWND hwnd);
 static void repair_settings_recovery_chain(void);
 static void reset_defaults_keep_data(void);
 static void refresh_timer_icon_by_state(HWND hwnd);
+static int flush_cloud_credits(void);
 static int stats_try_today(int *value);
+static int stats_directory_readable(const wchar_t *directory);
+static void stats_cache_invalidate(void);
+static int stats_verify_readable_for_edit(const wchar_t *directory);
+static void stats_start_async_refresh(HWND hwnd);
+static void stats_shutdown_async(void);
 static int stats_fallback_credit(int count);
 static int stats_has_read_error(void);
 static void stats_suppress_read_warning(void);
@@ -565,6 +576,8 @@ static void sr_mouse_hint(wchar_t *out, size_t capacity);
 static void sr_validate(void);
 static void sr_dismiss(int restore);
 static void repeat_reminder_cancel(void);
+static void repeat_reminder_freeze(ULONGLONG now);
+static void repeat_reminder_thaw(ULONGLONG now);
 static void repeat_reminder_event(TimerMode source);
 static void repeat_reminder_user_closed(unsigned generation);
 static void repeat_reminder_preferences_changed(void);
@@ -695,7 +708,16 @@ static void get_module_directory(wchar_t* out, size_t outChars) {
     out[outChars - 1] = L'\0';
 }
 
+#ifdef POMODORO_TEST_IO
+static wchar_t test_cloud_root[MAX_PATH];
+#endif
 static int get_onedrive_directory(wchar_t* out, size_t outChars) {
+#ifdef POMODORO_TEST_IO
+    if (!test_cloud_root[0]) return 0;
+    wcscpy(out,test_cloud_root);
+    return 1;
+#endif
+
     DWORD n;
     if (!out || outChars == 0) return 0;
     n = GetEnvironmentVariableW(L"OneDrive", out, (DWORD)outChars);
@@ -703,7 +725,9 @@ static int get_onedrive_directory(wchar_t* out, size_t outChars) {
 
     {
         PWSTR knownPath = NULL;
-        if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_OneDrive, 0, NULL, &knownPath)) && knownPath) {
+        // Older MinGW headers omit the Windows SDK's FOLDERID_OneDrive.
+        static const GUID oneDriveFolder={0xa52bba46,0xe9e1,0x435f,{0xb3,0xd9,0x28,0xda,0xa6,0x48,0xc0,0xf6}};
+        if (SUCCEEDED(SHGetKnownFolderPath(&oneDriveFolder, 0, NULL, &knownPath)) && knownPath) {
             wcsncpy(out, knownPath, outChars - 1);
             out[outChars - 1] = L'\0';
             CoTaskMemFree(knownPath);
@@ -733,6 +757,7 @@ static int resolve_data_dir_for_mode(DataLocationMode mode, const wchar_t* custo
     if (mode == DATA_LOC_ONEDRIVE) {
         wchar_t oneDriveDir[MAX_PATH] = L"";
         if (get_onedrive_directory(oneDriveDir, MAX_PATH)) {
+            if (wcslen(oneDriveDir)+15+72>=outChars || GetFileAttributesW(oneDriveDir)==INVALID_FILE_ATTRIBUTES) return 0;
             join_path(outDir, outChars, oneDriveDir, L"PomodoroTimer");
             return 1;
         }
@@ -783,12 +808,14 @@ static void load_data_location_from_registry(void) {
     }
 
     if (!resolve_data_dir_for_mode(g_data_location_mode, g_custom_data_dir, g_data_dir, MAX_PATH)) {
-        // Keep selected mode from registry; only fallback runtime directory for this session.
+        // Preserve the registry choice and avoid writing cloud records to the wrong location.
+        MessageBoxW(NULL,L"无法定位原数据目录。本次仅使用程序目录，下次启动会重试原位置。",L"存储位置暂不可用",MB_OK|MB_ICONWARNING);
+        g_data_location_mode = DATA_LOC_DEFAULT;
         get_module_directory(g_data_dir, MAX_PATH);
     }
     ensure_directory_exists(g_data_dir);
     build_data_file_paths();
-    repair_settings_recovery_chain();
+    if (g_data_location_mode!=DATA_LOC_ONEDRIVE) repair_settings_recovery_chain();
 }
 
 static int copy_if_exists(const wchar_t* src, const wchar_t* dst) {
@@ -803,70 +830,6 @@ static void repair_settings_recovery_chain(void) {
     char bytes[8192];if(g_settings_lock_ready)EnterCriticalSection(&g_settings_file_lock);
     config_recover_read(bytes,sizeof(bytes));
     if(g_settings_lock_ready)LeaveCriticalSection(&g_settings_file_lock);
-}
-
-static int migrate_data_files(const wchar_t* oldDir, const wchar_t* newDir, int* migratedCount, int* failedCount, int* expectedCount) {
-    wchar_t src[MAX_PATH];
-    wchar_t dst[MAX_PATH];
-    int ok = 1;
-    static const wchar_t* names[] = {L"pomodoro_settings.json", L"pomodoro_settings.json.tmp", L"pomodoro_settings.json.bak", L"pomodoro_log.csv", L"pomodoro_adjustments.csv"};
-    int i;
-
-    if (migratedCount) *migratedCount = 0;
-    if (failedCount) *failedCount = 0;
-    if (expectedCount) *expectedCount = 0;
-
-    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); ++i) {
-        DWORD attr;
-        join_path(src, MAX_PATH, oldDir, names[i]);
-        join_path(dst, MAX_PATH, newDir, names[i]);
-        attr = GetFileAttributesW(src);
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
-
-        if (expectedCount) (*expectedCount)++;
-
-        if (CopyFileW(src, dst, TRUE)) {
-            if (migratedCount) (*migratedCount)++;
-            continue;
-        }
-
-        ok = 0;
-        if (failedCount) (*failedCount)++;
-    }
-
-    return ok;
-}
-
-static int migrate_archive_logs(const wchar_t* oldDir, const wchar_t* newDir, int* migratedCount, int* failedCount, int* expectedCount) {
-    WIN32_FIND_DATAW ffd;
-    HANDLE hFind;
-    wchar_t pattern[MAX_PATH];
-    wchar_t src[MAX_PATH];
-    wchar_t dst[MAX_PATH];
-    int ok = 1;
-
-    swprintf(pattern, MAX_PATH, L"%ls\\pomodoro_log_*.csv", oldDir);
-    hFind = FindFirstFileW(pattern, &ffd);
-    if (hFind == INVALID_HANDLE_VALUE) return 1;
-
-    do {
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (expectedCount) (*expectedCount)++;
-
-        swprintf(src, MAX_PATH, L"%ls\\%ls", oldDir, ffd.cFileName);
-        swprintf(dst, MAX_PATH, L"%ls\\%ls", newDir, ffd.cFileName);
-
-        if (CopyFileW(src, dst, TRUE)) {
-            if (migratedCount) (*migratedCount)++;
-            continue;
-        }
-
-        ok = 0;
-        if (failedCount) (*failedCount)++;
-    } while (FindNextFileW(hFind, &ffd));
-
-    FindClose(hFind);
-    return ok;
 }
 
 static int directory_has_data_files(const wchar_t* dir) {
@@ -893,35 +856,6 @@ static int directory_has_data_files(const wchar_t* dir) {
     return 0;
 }
 
-static int delete_data_files_in_directory(const wchar_t* dir) {
-    WIN32_FIND_DATAW ffd;
-    HANDLE hFind;
-    wchar_t path[MAX_PATH];
-    wchar_t pattern[MAX_PATH];
-    static const wchar_t* names[] = {L"pomodoro_settings.json", L"pomodoro_settings.json.tmp", L"pomodoro_settings.json.bak", L"pomodoro_log.csv", L"pomodoro_adjustments.csv"};
-    int ok = 1;
-    int i;
-
-    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); ++i) {
-        DWORD attr;
-        join_path(path, MAX_PATH, dir, names[i]);
-        attr = GetFileAttributesW(path);
-        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) && !DeleteFileW(path)) ok = 0;
-    }
-
-    swprintf(pattern, MAX_PATH, L"%ls\\pomodoro_log_*.csv", dir);
-    hFind = FindFirstFileW(pattern, &ffd);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            swprintf(path, MAX_PATH, L"%ls\\%ls", dir, ffd.cFileName);
-            if (!DeleteFileW(path)) ok = 0;
-        } while (FindNextFileW(hFind, &ffd));
-        FindClose(hFind);
-    }
-    return ok;
-}
-
 static int choose_folder_dialog(HWND owner, const wchar_t* title, wchar_t* outPath, size_t outChars) {
 #ifdef POMODORO_TEST_IO
     if (test_io_active) {
@@ -945,15 +879,50 @@ static int choose_folder_dialog(HWND owner, const wchar_t* title, wchar_t* outPa
     return ok;
 }
 
+#include "import_transaction.h"
+
+// Remove only verified copies from this operation. A concurrently arriving
+// cloud file, even one with a matching name, is never part of the rollback.
+static int remove_unchanged_copies(const wchar_t *dir,const wchar_t *other,DataManifest *files,int copied) {
+    int ok=1;
+    for (int i=0;i<copied;i++) {
+        wchar_t a[MAX_PATH],b[MAX_PATH];
+        if (swprintf(a,MAX_PATH,L"%ls\\%ls",dir,files->names[i])<0 ||
+            swprintf(b,MAX_PATH,L"%ls\\%ls",other,files->names[i])<0 ||
+            !data_files_equal(a,b) || !DeleteFileW(a)) ok=0;
+    }
+    return ok;
+}
+
+// Probe without repair. Never rewrite an existing destination during adoption.
+static char adoption_config[8192];
+static int adopting_directory;
+static int probe_existing_data(const wchar_t *dir) {
+    const wchar_t *names[]={L"pomodoro_settings.json",L"pomodoro_settings.json.tmp",L"pomodoro_settings.json.bak"};
+    wchar_t path[MAX_PATH];
+    adoption_config[0]=0;
+    if (wcslen(dir)+72>=MAX_PATH || !stats_directory_readable(dir)) return 0;
+    for (int i=0;i<3;i++) {
+        join_path(path,MAX_PATH,dir,names[i]);
+        DWORD attr=GetFileAttributesW(path);
+        if (attr==INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError()!=ERROR_FILE_NOT_FOUND) return 0;
+            continue;
+        }
+        // A locked or invalid primary must not be silently replaced by a stale backup.
+        return !(attr&FILE_ATTRIBUTE_DIRECTORY) && config_read_valid(path,adoption_config,sizeof(adoption_config));
+    }
+    return 1; // Statistics-only directory. Use defaults without creating settings.
+}
+
 static int switch_data_location_impl(HWND hwnd, DataLocationMode mode, const wchar_t* customPath) {
     wchar_t targetDir[MAX_PATH];
     wchar_t prevDir[MAX_PATH];
     wchar_t prevCustomDir[MAX_PATH];
     DataLocationMode prevMode = g_data_location_mode;
     int migrated = 0;
-    int failed = 0;
     int expected = 0;
-    int copiedForSwitch = 0;
+    DataManifest files={0};
 
     if (is_running) {
         MessageBoxW(hwnd, L"请暂停计时后切换数据位置。", L"提示", MB_OK | MB_ICONINFORMATION);
@@ -961,7 +930,7 @@ static int switch_data_location_impl(HWND hwnd, DataLocationMode mode, const wch
     }
 
     if (!resolve_data_dir_for_mode(mode, customPath, targetDir, MAX_PATH)) {
-        MessageBoxW(hwnd, L"目标数据位置不可用。", L"错误", MB_OK | MB_ICONERROR);
+        MessageBoxW(hwnd, mode==DATA_LOC_ONEDRIVE ? L"无法定位 OneDrive，请确认客户端已登录并完成初始化。" : L"目标数据位置不可用。", L"错误", MB_OK | MB_ICONERROR);
         return 0;
     }
 
@@ -979,26 +948,48 @@ static int switch_data_location_impl(HWND hwnd, DataLocationMode mode, const wch
             return 0;
         }
     }
-    if (!save_settings()) return 0;
-
-    if (prevDir[0] && _wcsicmp(prevDir, targetDir) != 0) {
-        if (directory_has_data_files(prevDir) && directory_has_data_files(targetDir)) {
-            MessageBoxW(hwnd,
-                L"目标位置已经包含番茄钟数据。为避免覆盖或合并出错，本次切换已取消。\n请先导出目标数据，或选择一个空目录。",
-                L"数据位置冲突", MB_OK | MB_ICONWARNING);
+    int different = _wcsicmp(prevDir,targetDir)!=0;
+    DataDirectoryId previous_id,target_id;
+    if (different && data_directory_id(prevDir,&previous_id) && data_directory_id(targetDir,&target_id) &&
+        data_same_id(previous_id,target_id)) different=0;
+    DataManifest target={0};
+    if (wcslen(targetDir)+72>=MAX_PATH || !data_manifest_read(targetDir,&target)) {
+        free(target.names);
+        MessageBoxW(hwnd,L"无法完整检查目标目录，请检查路径长度、权限和同步状态。",L"未切换数据位置",MB_OK|MB_ICONWARNING);
+        return 0;
+    }
+    int use_existing = different && target.count!=0;
+    free(target.names);
+    if (use_existing) {
+        if (mode!=DATA_LOC_ONEDRIVE) {
+            MessageBoxW(hwnd,L"目标位置已有数据，未执行迁移。请选择空目录。",L"数据位置冲突",MB_OK|MB_ICONWARNING);
             return 0;
         }
-
-        int okMain = migrate_data_files(prevDir, targetDir, &migrated, &failed, &expected);
-        int okArchive = migrate_archive_logs(prevDir, targetDir, &migrated, &failed, &expected);
-        if (!(okMain && okArchive)) {
-            delete_data_files_in_directory(targetDir);
-            MessageBoxW(hwnd,
-                L"数据复制失败，已回滚目标目录；当前数据位置保持不变。",
-                L"迁移失败", MB_OK | MB_ICONERROR);
+        if (MessageBoxW(hwnd,L"OneDrive 中已有番茄钟数据。要直接使用其中的设置和统计吗？\n\n本机原数据会保留，两份记录不会合并。",L"使用 OneDrive 已有数据",MB_YESNO|MB_ICONQUESTION)!=IDYES)
             return 0;
-        } else {
-            copiedForSwitch = expected > 0;
+        if (is_running || !probe_existing_data(targetDir)) {
+            MessageBoxW(hwnd,L"计时已继续，或 OneDrive 配置、统计暂时无法完整读取。请暂停计时并检查同步状态。原位置保持不变。",L"未切换数据位置",MB_OK|MB_ICONWARNING);
+            return 0;
+        }
+    } else if (different) {
+        if (!save_settings()) return 0;
+        if (!data_manifest_read(prevDir,&files) || !files.count || is_running) {
+            free(files.names);
+            MessageBoxW(hwnd,L"原数据暂不可读或计时已继续，未迁移。",L"未切换数据位置",MB_OK|MB_ICONWARNING);
+            return 0;
+        }
+        expected=(int)files.count;
+        for (;migrated<expected;migrated++) {
+            wchar_t from[MAX_PATH],to[MAX_PATH];
+            if (swprintf(from,MAX_PATH,L"%ls\\%ls",prevDir,files.names[migrated])<0 ||
+                swprintf(to,MAX_PATH,L"%ls\\%ls",targetDir,files.names[migrated])<0 ||
+                !data_copy_verified(from,to,5,0)) break;
+        }
+        if (migrated!=expected || !probe_existing_data(targetDir)) {
+            remove_unchanged_copies(targetDir,prevDir,&files,migrated);
+            free(files.names);
+            MessageBoxW(hwnd,L"目标目录内容有变化或复制验证失败。当前数据位置保持不变，请检查目标目录。",L"迁移失败",MB_OK|MB_ICONERROR);
+            return 0;
         }
     }
 
@@ -1016,29 +1007,35 @@ static int switch_data_location_impl(HWND hwnd, DataLocationMode mode, const wch
         wcsncpy(g_data_dir, prevDir, MAX_PATH - 1);
         g_data_dir[MAX_PATH - 1] = L'\0';
         build_data_file_paths();
-        if (copiedForSwitch) delete_data_files_in_directory(targetDir);
+        remove_unchanged_copies(targetDir,prevDir,&files,migrated);
+        free(files.names);
         MessageBoxW(hwnd, L"无法保存新的数据位置，切换已回滚。", L"切换失败", MB_OK | MB_ICONERROR);
         return 0;
     }
     build_data_file_paths();
-    repair_settings_recovery_chain();
+    stats_cache_invalidate();
+    flush_cloud_credits();
+    adopting_directory = use_existing;
     load_settings_preserving_runtime();
+    adopting_directory = 0;
     pomodoro_count = get_today_count_from_storage();
     refresh_today_count_if_day_changed(hwnd, 1);
     load_heatmap_data();
     if (g_hHeatmapWnd) InvalidateRect(g_hHeatmapWnd, NULL, TRUE);
     refresh_timer_icon_by_state(hwnd);
-    if (_wcsicmp(prevDir, targetDir) != 0) {
+    if (different) {
         wchar_t okMsg[384];
-        if (expected > 0) {
+        if (use_existing) {
+            swprintf(okMsg,384,L"已使用 OneDrive 中的设置和统计。原目录数据已保留。\n%ls",targetDir);
+        } else if (expected > 0) {
             swprintf(okMsg, 384, L"数据位置已安全切换到:\n%ls\n共迁移 %d/%d 个文件。", targetDir, migrated, expected);
         } else {
             swprintf(okMsg, 384, L"数据位置已切换到:\n%ls\n旧位置无可迁移文件。", targetDir);
         }
         MessageBoxW(hwnd, okMsg, L"提示", MB_OK | MB_ICONINFORMATION);
     }
-    if (copiedForSwitch) {
-        if (!delete_data_files_in_directory(prevDir)) {
+    if (migrated && mode!=DATA_LOC_ONEDRIVE && prevMode!=DATA_LOC_ONEDRIVE) {
+        if (!remove_unchanged_copies(prevDir,targetDir,&files,migrated)) {
             MessageBoxW(hwnd,
                 L"新数据位置已经启用，但部分旧文件无法删除。新位置数据完整，旧文件可稍后手动清理。",
                 L"旧文件未完全清理", MB_OK | MB_ICONWARNING);
@@ -1046,6 +1043,7 @@ static int switch_data_location_impl(HWND hwnd, DataLocationMode mode, const wch
             RemoveDirectoryW(prevDir);
         }
     }
+    free(files.names);
     return 1;
 }
 
@@ -1150,10 +1148,13 @@ static int export_data_to_folder_impl(HWND hwnd) {
     return 1;
 }
 
-#include "import_transaction.h"
 static int data_operation_busy;
 static int data_operation_begin(HWND hwnd) {
     if(data_operation_busy){MessageBoxW(hwnd,L"当前数据操作尚未结束，请完成后再进行其他数据操作。",L"提示",MB_OK|MB_ICONINFORMATION);return 0;}
+    if (!flush_cloud_credits()) {
+        MessageBoxW(hwnd,L"仍有本机完成记录等待同步。请恢复 OneDrive 目录访问后再操作。",L"统计待同步",MB_OK|MB_ICONWARNING);
+        return 0;
+    }
     data_operation_busy=1;return 1;
 }
 static int import_data_from_folder(HWND hwnd) {
@@ -1181,6 +1182,7 @@ static void reset_defaults_keep_data(void) {
     settings.default_pomodoro_is_long = 1;
     settings.default_break_is_long = 0;
     settings.enable_overtime_count_up = 1;
+    settings.no_idle = 0;
     settings.enable_micro_break = 0;
     settings.micro_break_interval_minutes = 15;
     settings.micro_break_duration_minutes = 1;
@@ -1612,6 +1614,21 @@ static int launch_timer_clock(HWND hwnd) {
     return 0;
 }
 
+// A running segment can hand its periodic wake-up and ticking sound directly
+// to the next one. Only the next segment's elapsed-time origin changes.
+static void begin_segment_clock(HWND hwnd) {
+    timer_remainder_ms = 0;
+    is_paused = 0;
+    is_running = 1;
+    if (!timer_clock_id) {
+        launch_timer_clock(hwnd);
+        return;
+    }
+    timer_last_tick = GetTickCount64();
+    if (settings.enable_clock_sound) start_clock_loop_sound();
+    else stop_clock_loop_sound();
+}
+
 static int is_pomodoro_mode(TimerMode mode) {
     return mode == TIMER_LONG_POMODORO || mode == TIMER_SHORT_POMODORO;
 }
@@ -1657,11 +1674,7 @@ static void clear_overtime_state(void) {
     overtime_source_mode = TIMER_NONE;
 }
 
-static int timer_time_cap(void) {
-    if (is_count_up_timer) return 9999 * 60;
-    if (current_timer_mode == TIMER_MICRO_BREAK) return micro.duration_seconds;
-    return session_rules.initial_seconds;
-}
+static int timer_time_cap(void) { return INT_MAX; }
 
 static void set_idle_mode_after_manual_stop(void) {
     TimerMode effective_mode = is_overtime ? overtime_source_mode : current_timer_mode;
@@ -1680,32 +1693,30 @@ static void set_idle_mode_after_manual_stop(void) {
     }
 }
 
+// Use compact units for long timers. The tooltip always has exact minutes and seconds.
+static void timer_tray_value(wchar_t out[16],const wchar_t *prefix,int seconds) {
+    int minutes=seconds/60;
+    if (minutes<1000) swprintf(out,16,L"%ls%d",prefix,seconds<60?seconds:minutes);
+    else if (minutes<6000) swprintf(out,16,L"%ls%dh",prefix,minutes/60);
+    else if (minutes<144000) swprintf(out,16,L"%ls%dd",prefix,minutes/1440);
+    else if (minutes<525600) swprintf(out,16,L"%ls%dw",prefix,minutes/10080);
+    else swprintf(out,16,L"%ls%dy",prefix,minutes/525600);
+}
+
 static void refresh_timer_icon_by_state(HWND hwnd) {
     sr_validate();
     wchar_t text[16];
     if (is_paused) wcscpy(text,L"Ⅱ");
     else if (micro.phase==MICRO_WAIT_START || micro.phase==MICRO_WAIT_RESUME) {
-        int value=micro.frozen_seconds<60 ? micro.frozen_seconds : micro.frozen_seconds/60;
-        swprintf(text,16,L"Ⅱ%d",value);
+        timer_tray_value(text,L"Ⅱ",micro.frozen_seconds);
     } else if (!timer_ui_is_ready()) {
-        int value=is_overtime ? overtime_seconds : remaining_seconds;
-        value=value<60 ? value : value/60;
-        swprintf(text,16,is_overtime ? L"+%d" : L"%d",value);
+        timer_tray_value(text,is_overtime ? L"+" : L"",is_overtime ? overtime_seconds : remaining_seconds);
     } else wcscpy(text,L"\u25BA");
     update_tray_icon(hwnd,text,pomodoro_count,is_overtime ? overtime_seconds : remaining_seconds);
     timer_refresh_toast();
 }
 
 static void start_mode_from_menu_core(HWND hwnd, TimerMode mode) {
-    if (timer_session_active()) {
-        stop_timer_clock();
-        is_paused = 0;
-        current_timer_mode = TIMER_NONE;
-        remaining_seconds = 0;
-        clear_count_up_state();
-        clear_overtime_state();
-    }
-
     if (mode == TIMER_LONG_POMODORO) {
         idle_mode = IDLE_POMODORO;
         idle_pomodoro_is_long = 1;
@@ -1730,8 +1741,8 @@ static void start_mode_from_menu_core(HWND hwnd, TimerMode mode) {
         start_timer(hwnd, settings.custom_duration, TIMER_CUSTOM);
     }
 
-    save_settings();
     refresh_timer_icon_by_state(hwnd);
+    if (fs_active) fs_refresh();
 }
 
 static void start_mode_from_menu(HWND hwnd, TimerMode mode) {
@@ -1777,17 +1788,13 @@ void start_timer(HWND hwnd, int duration_minutes, TimerMode mode) {
     close_toast_notification_if_open();
     clear_micro_state();
     InterlockedIncrement(&fs_session);
-    stop_timer_clock();
     clear_overtime_state();
 
     is_count_up_timer = mode == TIMER_COUNT_UP;
     remaining_seconds = is_count_up_timer ? 0 : duration_minutes * 60;
-    is_running = 1;
-    is_paused = 0;
     current_timer_mode = mode;
     session_rules.valid = 1;
     session_rules.initial_seconds = remaining_seconds;
-    timer_remainder_ms = 0;
     session_rules.overtime = settings.enable_overtime_count_up;
     session_rules.count = settings.enable_pomodoro_count;
     session_rules.long_count = settings.long_pomodoro_count;
@@ -1797,7 +1804,7 @@ void start_timer(HWND hwnd, int duration_minutes, TimerMode mode) {
         micro.interval_seconds = settings.micro_break_interval_minutes * 60;
         micro.duration_seconds = settings.micro_break_duration_minutes * 60;
     }
-    launch_timer_clock(hwnd);
+    begin_segment_clock(hwnd);
 }
 
 // Check if autostart is enabled in registry
@@ -1905,11 +1912,11 @@ INT_PTR CALLBACK SettingsDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM 
                     custom_timer = atoi(buf);
                     
                     // Validate values
-                    if (long_pomodoro > 0 && long_pomodoro <= 720 &&
-                        short_pomodoro > 0 && short_pomodoro <= 720 &&
-                        short_break > 0 && short_break <= 60 && 
-                        long_break > 0 && long_break <= 120 &&
-                        custom_timer > 0 && custom_timer <= 720) {
+                    if (long_pomodoro > 0 && long_pomodoro <= MAX_TIMER_MINUTES &&
+                        short_pomodoro > 0 && short_pomodoro <= MAX_TIMER_MINUTES &&
+                        short_break > 0 && short_break <= MAX_TIMER_MINUTES &&
+                        long_break > 0 && long_break <= MAX_TIMER_MINUTES &&
+                        custom_timer > 0 && custom_timer <= MAX_TIMER_MINUTES) {
                         
                         settings.long_pomodoro_duration = long_pomodoro;
                         settings.short_pomodoro_duration = short_pomodoro;
@@ -1981,7 +1988,7 @@ INT_PTR CALLBACK AboutDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPa
     switch (uMsg) {
         case WM_INITDIALOG: {
             SetWindowTextW(hwndDlg, L"关于番茄钟");
-            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.0.13");
+            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.1.2");
             SetDlgItemTextW(hwndDlg, 211, L"一个简洁的效率工具");
             SetDlgItemTextW(hwndDlg, 212, L"作者: Ferenc Lutischan");
             SetDlgItemTextW(hwndDlg, IDC_WEBSITE, L"访问项目主页");
@@ -2475,18 +2482,20 @@ void ShowCompletionNotification(HWND hwnd, int completed_mode) {
         InvalidateRect(g_hToastWnd, NULL, TRUE);
         UpdateWindow(g_hToastWnd);
 
-        // Show window and bring to foreground
-        ShowWindow(g_hToastWnd, SW_SHOW);
+        // A strong reminder fallback must obey the same no-activation contract.
+        int passive = toast_reminder_origin == 2;
+        ShowWindow(g_hToastWnd, passive ? SW_SHOWNOACTIVATE : SW_SHOW);
         UpdateWindow(g_hToastWnd);
-        SetWindowPos(g_hToastWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(g_hToastWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (passive ? SWP_NOACTIVATE : 0));
         GetWindowRect(g_hToastWnd, &g_toast_expanded_rect);
         if (toast_auto_collapse_enabled()) {
             SetTimer(g_hToastWnd, 1, (UINT)10000, NULL);
         }
 
-        // Try to bring to foreground
-        AllowSetForegroundWindow(GetCurrentProcessId());
-        SetForegroundWindow(g_hToastWnd);
+        if (!passive) {
+            AllowSetForegroundWindow(GetCurrentProcessId());
+            SetForegroundWindow(g_hToastWnd);
+        }
     } else {
         OutputDebugStringW(L"ShowCompletionNotification: failed to create toast window\n");
     }
@@ -2542,21 +2551,24 @@ static int stats_append_line(const wchar_t *path,const char *line) {
 #ifdef POMODORO_TEST_IO
     if(test_fail_stats_commit) ok=0;
 #endif
-    if(ok) ok=MoveFileExW(temporary,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+    if(ok) ok=replace_with_retry(temporary,path);
     if(!ok) DeleteFileW(temporary);
     return ok;
 }
 
+#include "cloud_statistics.h"
 #include "statistics_snapshot.h"
 
 static int sync_today_count_to_target(int targetCount) {
+    if (!flush_cloud_credits()) return 0;
     int value;if(!stats_try_today(&value))return 0;
-    time_t now=time(NULL);struct tm *date=localtime(&now);if(!date)return 0;
-    char today[11];sprintf(today,"%04d-%02d-%02d",date->tm_year+1900,date->tm_mon+1,date->tm_mday);
+    if (!stats_verify_readable_for_edit(g_data_dir)) { stats_read_failed(); return 0; }
+    time_t now=stats_current_time();struct tm date;if(!stats_localtime(now,&date))return 0;
+    char today[11];sprintf(today,"%04d-%02d-%02d",date.tm_year+1900,date.tm_mon+1,date.tm_mday);
     if(strcmp(today,stats_snapshot_date)||_wcsicmp(g_data_dir,stats_snapshot_dir))return 0;
-    int raw=get_day_count_value(date->tm_year+1900,date->tm_mon+1,date->tm_mday);
+    int raw=get_day_count_value(date.tm_year+1900,date.tm_mon+1,date.tm_mday);
     LONGLONG delta=(LONGLONG)targetCount-raw;if(delta<INT_MIN||delta>INT_MAX)return 0;
-    if(!delta)return 1;char line[96];sprintf(line,"%s,%d\n",today,(int)delta);return stats_append_line(g_adjustments_path,line);
+    if(!delta)return 1;char line[96];sprintf(line,"%s,%d\n",today,(int)delta);return stats_append_record(1,line);
 }
 
 static int get_day_count_value(int year, int month, int day) {
@@ -2625,12 +2637,16 @@ static int parse_pomodoro_log_entry(const char* line, char date[11], int* comple
 }
 
 int record_completed_pomodoros(int completedCount) {
-    time_t now=time(NULL);struct tm *tmNow=localtime(&now);char line[128];
-    if(!tmNow) return 0;
+    time_t now=stats_current_time();struct tm tmNow;char line[128];
+    if(!stats_localtime(now,&tmNow)) return 0;
     completedCount=clamp_int(completedCount,1,9999);
-    sprintf(line,"%04d-%02d-%02d,%02d:%02d:%02d,%d\n",tmNow->tm_year+1900,
-        tmNow->tm_mon+1,tmNow->tm_mday,tmNow->tm_hour,tmNow->tm_min,tmNow->tm_sec,completedCount);
-    int saved=stats_append_line(g_log_path,line);
+    sprintf(line,"%04d-%02d-%02d,%02d:%02d:%02d,%d\n",tmNow.tm_year+1900,
+        tmNow.tm_mon+1,tmNow.tm_mday,tmNow.tm_hour,tmNow.tm_min,tmNow.tm_sec,completedCount);
+    int saved=stats_append_record(0,line);
+    if (!saved && g_data_location_mode==DATA_LOC_ONEDRIVE && queue_cloud_credit(line)) {
+        if (g_main_hwnd) PostMessageW(g_main_hwnd,WM_STATS_SAVE_FAILED,1,0);
+        saved=1;
+    }
     if(saved && g_hHeatmapWnd) InvalidateRect(g_hHeatmapWnd,NULL,TRUE);
     return saved;
 }
@@ -2638,24 +2654,32 @@ int record_completed_pomodoros(int completedCount) {
 static int get_today_count_from_storage(void) { int value;return stats_try_today(&value)?value:pomodoro_count; }
 
 static void refresh_today_count_if_day_changed(HWND hwnd, int forceRefresh) {
-    time_t now = time(NULL);
-    struct tm* tmNow = localtime(&now);
+    time_t now = stats_current_time();
+    struct tm tmNow;
     char today[11];
     int newCount;
+    int anyChanged = 0;
+    int dateChanged = 0;
 
-    if (!tmNow) return;
-    sprintf(today, "%04d-%02d-%02d", tmNow->tm_year + 1900, tmNow->tm_mon + 1, tmNow->tm_mday);
+    if (!stats_localtime(now, &tmNow)) return;
+    sprintf(today, "%04d-%02d-%02d", tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday);
 
     if (!forceRefresh && !stats_needs_refresh && strcmp(g_last_count_sync_date, today) == 0) return;
 
-    if(!stats_try_today(&newCount))return;
+    if(!stats_try_today_ex(&newCount, &anyChanged, &dateChanged))return;
     stats_needs_refresh=0;
     strncpy(g_last_count_sync_date, today, 10);
     g_last_count_sync_date[10] = '\0';
+    if ((anyChanged || dateChanged) && g_hHeatmapWnd) {
+        if (g_heatmap_selected_day > 0) {
+            int c = get_day_count_value(g_heatmap_display_year, g_heatmap_display_month, g_heatmap_selected_day);
+            swprintf(g_heatmap_info_text, 160, L"%04d-%02d-%02d 完成番茄钟: %d",
+                g_heatmap_display_year, g_heatmap_display_month, g_heatmap_selected_day, c);
+        }
+        InvalidateRect(g_hHeatmapWnd, NULL, TRUE);
+    }
     if (newCount != pomodoro_count) {
         pomodoro_count = newCount;
-        save_settings();
-        if (g_hHeatmapWnd) InvalidateRect(g_hHeatmapWnd, NULL, TRUE);
         if (hwnd && nid.hWnd) {
             refresh_timer_icon_by_state(hwnd);
         }
@@ -2807,8 +2831,7 @@ LRESULT CALLBACK HeatmapWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int cellW = app_scale(48, dpi);
             int cellH = app_scale(34, dpi);
 
-            // Keep the calendar live even if sessions complete while window remains open.
-            load_heatmap_data();
+            // Paint uses the cached snapshot updated asynchronously and on local writes.
 
             int titleSize = app_scale(20, dpi);
             int bodySize = app_scale(15, dpi);
@@ -3033,7 +3056,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_USER + 1: // Tray icon message
             if (wParam == nid.uID && wParam != 0 && td_tray_message(LOWORD(lParam))) return 0;
             if (LOWORD(lParam) == WM_LBUTTONUP) {
-                timer_primary_action(hwnd);
+                if (!wParam || tray_accept_click(GetTickCount64())) timer_primary_action(hwnd);
             } else if (LOWORD(lParam) == WM_MBUTTONUP) {
                 fs_show_all();
             } else if (LOWORD(lParam) == WM_RBUTTONUP) {
@@ -3056,6 +3079,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_hMenu = hMenu; // Store menu handle for language updates
 
                 AppendMenu(hControlMenu, MF_STRING, ID_MENU_START_CURRENT, timer_ui_primary_label());
+                unsigned menu_stage = timer_stage_generation;
+                if (timer_can_complete_early())
+                    AppendMenu(hControlMenu, MF_STRING, ID_MENU_COMPLETE_EARLY, L"提前完成");
                 AppendMenu(hControlMenu, MF_STRING | (is_paused ? MF_CHECKED : 0) | (timer_ui_can_pause() ? MF_ENABLED : MF_GRAYED), ID_MENU_PAUSE_RESUME, timer_ui_pause_label());
 
                 AppendMenu(hControlMenu, MF_SEPARATOR, 0, NULL);
@@ -3100,6 +3126,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenu(hOptionMenu, MF_STRING | (settings.enable_clock_sound ? MF_CHECKED : 0), 4, L"时钟音效");
                 AppendMenu(hOptionMenu, MF_STRING | (timer_setting_locked(ID_MENU_ENABLE_MICRO_BREAK) ? MF_GRAYED : 0) | (settings.enable_micro_break ? MF_CHECKED : 0), ID_MENU_ENABLE_MICRO_BREAK, L"微休息");
                 AppendMenu(hOptionMenu, MF_STRING | (timer_setting_locked(ID_MENU_ENABLE_POMODORO_COUNT) ? MF_GRAYED : 0) | (settings.enable_pomodoro_count ? MF_CHECKED : 0), ID_MENU_ENABLE_POMODORO_COUNT, L"番茄钟计数");
+                AppendMenu(hOptionMenu, MF_STRING | (settings.no_idle ? MF_CHECKED : 0), ID_MENU_NO_IDLE, L"无待机");
                 AppendMenu(hOptionMenu, MF_STRING | (timer_setting_locked(ID_MENU_ENABLE_OVERTIME) ? MF_GRAYED : 0) | (settings.enable_overtime_count_up ? MF_CHECKED : 0), ID_MENU_ENABLE_OVERTIME, L"超时正计时");
                 AppendMenu(hOptionMenu, MF_STRING | (autostart_enabled ? MF_CHECKED : 0), 5, L"开机启动");
                 AppendMenu(hOptionMenu, MF_SEPARATOR, 0, NULL);
@@ -3199,6 +3226,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (!save_settings()) settings.fullscreen_show_text = !settings.fullscreen_show_text;
                         if (fs_active) fs_refresh();
                         break;
+                    case ID_MENU_NO_IDLE:
+                        settings.no_idle = !settings.no_idle;
+                        if (!save_settings()) settings.no_idle = !settings.no_idle;
+                        break;
+                    case ID_MENU_COMPLETE_EARLY:
+                        timer_complete_early(hwnd, menu_stage);
+                        break;
                     case ID_MENU_START_CURRENT:
                         if (timer_ui_can_start()) timer_primary_action(hwnd);
                         break;
@@ -3269,7 +3303,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_REPEAT_INTERVAL: {
                         int previous = settings.repeat_reminder_interval_minutes, value = previous;
-                        if (PromptForInteger(hwnd, L"重复提醒间隔", L"请输入分钟数:", value, 1, 720, &value) && value != settings.repeat_reminder_interval_minutes) {
+                        if (PromptForInteger(hwnd, L"重复提醒间隔", L"请输入分钟数:", value, 1, INT_MAX, &value) && value != settings.repeat_reminder_interval_minutes) {
                             previous = settings.repeat_reminder_interval_minutes;
                             settings.repeat_reminder_interval_minutes = value;
                             if (!save_settings()) settings.repeat_reminder_interval_minutes = previous;
@@ -3284,7 +3318,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     case ID_MENU_MICRO_INTERVAL:
                     case ID_MENU_MICRO_DURATION: {
                         int value = cmd == ID_MENU_MICRO_INTERVAL ? settings.micro_break_interval_minutes : settings.micro_break_duration_minutes;
-                        int maximum = cmd == ID_MENU_MICRO_INTERVAL ? 720 : 60;
+                        int maximum = MAX_TIMER_MINUTES;
                         if (PromptForInteger(hwnd, cmd == ID_MENU_MICRO_INTERVAL ? L"微休息间隔" : L"微休息时长", L"请输入分钟数:", value, 1, maximum, &value) &&
                             !timer_setting_locked(cmd)) {
                             if (cmd == ID_MENU_MICRO_INTERVAL) settings.micro_break_interval_minutes = value;
@@ -3318,7 +3352,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         break;
                     case ID_MENU_SET_POMODORO_DURATION: {
                         int minutes = settings.long_pomodoro_duration;
-                        if (PromptForInteger(hwnd, L"长番茄钟时长", L"请输入长番茄钟时长(1-720分钟):", minutes, 1, 720, &minutes)) {
+                        if (PromptForInteger(hwnd, L"长番茄钟时长", L"请输入长番茄钟时长:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.long_pomodoro_duration = minutes;
                             save_settings();
                         }
@@ -3326,7 +3360,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_SET_SHORT_POMODORO_DURATION: {
                         int minutes = settings.short_pomodoro_duration;
-                        if (PromptForInteger(hwnd, L"短番茄钟时长", L"请输入短番茄钟时长(1-720分钟):", minutes, 1, 720, &minutes)) {
+                        if (PromptForInteger(hwnd, L"短番茄钟时长", L"请输入短番茄钟时长:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.short_pomodoro_duration = minutes;
                             save_settings();
                         }
@@ -3342,7 +3376,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_SET_SHORT_BREAK_DURATION: {
                         int minutes = settings.short_break_duration;
-                        if (PromptForInteger(hwnd, L"短休息时长", L"请输入短休息时长(1-60分钟):", minutes, 1, 60, &minutes)) {
+                        if (PromptForInteger(hwnd, L"短休息时长", L"请输入短休息时长:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.short_break_duration = minutes;
                             save_settings();
                         }
@@ -3350,7 +3384,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_SET_LONG_BREAK_DURATION: {
                         int minutes = settings.long_break_duration;
-                        if (PromptForInteger(hwnd, L"长休息时长", L"请输入长休息时长(1-120分钟):", minutes, 1, 120, &minutes)) {
+                        if (PromptForInteger(hwnd, L"长休息时长", L"请输入长休息时长:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.long_break_duration = minutes;
                             save_settings();
                         }
@@ -3358,7 +3392,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_SET_CUSTOM_DURATION: {
                         int minutes = settings.custom_duration;
-                        if (PromptForInteger(hwnd, L"自定义时长", L"请输入自定义时长(1-720分钟):", minutes, 1, 720, &minutes)) {
+                        if (PromptForInteger(hwnd, L"自定义时长", L"请输入自定义时长:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.custom_duration = minutes;
                             save_settings();
                         }
@@ -3373,7 +3407,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     case ID_MENU_SET_TIME_BLOCK: {
                         int minutes = settings.adjust_block_minutes;
-                        if (PromptForInteger(hwnd, L"步进分钟", L"请输入步进分钟数(1-120):", minutes, 1, 120, &minutes)) {
+                        if (PromptForInteger(hwnd, L"步进分钟", L"请输入步进分钟数:", minutes, 1, MAX_TIMER_MINUTES, &minutes)) {
                             settings.adjust_block_minutes = minutes;
                             save_settings();
                         }
@@ -3397,9 +3431,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         switch_data_location(hwnd, DATA_LOC_DEFAULT, NULL);
                         break;
                     case ID_MENU_DATA_LOC_ONEDRIVE:
-                        if (!switch_data_location(hwnd, DATA_LOC_ONEDRIVE, NULL)) {
-                            MessageBoxW(hwnd, L"未检测到 OneDrive 路径。", L"提示", MB_OK | MB_ICONINFORMATION);
-                        }
+                        switch_data_location(hwnd, DATA_LOC_ONEDRIVE, NULL);
                         break;
                     case ID_MENU_DATA_LOC_CUSTOM: {
                         wchar_t picked[MAX_PATH] = L"";
@@ -3414,12 +3446,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     case ID_MENU_SET_TIME: {
                         if (!timer_can_edit_time()) break;
                         int minutes = is_count_up_timer ? remaining_seconds / 60 :
-                            (remaining_seconds > 0 ? (remaining_seconds + 59) / 60 :
+                            (remaining_seconds > 0 ? min(MAX_TIMER_MINUTES,1 + (remaining_seconds - 1) / 60) :
                             (settings.default_pomodoro_is_long ? get_long_pomodoro_duration() : settings.short_pomodoro_duration));
                         int minMinutes = is_count_up_timer ? 0 : 1;
-                        int maxMinutes = is_count_up_timer ? 9999 : INT_MAX;
+                        int maxMinutes = MAX_TIMER_MINUTES;
                         const wchar_t* title = is_count_up_timer ? L"修改已计时时间" : L"修改剩余时间";
-                        const wchar_t* label = is_count_up_timer ? L"请输入已计时分钟(0-9999):" : L"请输入剩余分钟，超过本轮设定时长将取上限:";
+                        const wchar_t* label = is_count_up_timer ? L"请输入已计时分钟数（可为 0）" : L"请输入剩余分钟数";
                         unsigned generation = timer_stage_generation;
                         if (PromptForInteger(hwnd, title, label, minutes, minMinutes, maxMinutes, &minutes)) {
                             timer_sync_clock(hwnd);
@@ -3439,7 +3471,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             int maxSeconds = timer_time_cap();
                             int proposed=timer_saturating_add(remaining_seconds,settings.adjust_block_minutes*60);
                             remaining_seconds=clamp_int(proposed,is_count_up_timer ? 0 : 1,maxSeconds);
-                            if(remaining_seconds!=proposed){timer_remainder_ms=0;timer_last_tick=GetTickCount64();}
+                            if(proposed==INT_MAX){timer_remainder_ms=0;timer_last_tick=GetTickCount64();}
                             refresh_timer_icon_by_state(hwnd);
                         } else {
                             MessageBoxW(hwnd, L"当前没有活动计时。", L"提示", MB_OK | MB_ICONINFORMATION);
@@ -3479,7 +3511,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         idle_mode = IDLE_POMODORO;
                         idle_pomodoro_is_long = 1;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_IDLE_SHORT_POMODORO:
@@ -3498,7 +3529,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         idle_mode = IDLE_POMODORO;
                         idle_pomodoro_is_long = 0;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_IDLE_SHORT_BREAK:
@@ -3517,7 +3547,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         idle_mode = IDLE_BREAK;
                         idle_break_is_long = 0;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_IDLE_LONG_BREAK:
@@ -3536,7 +3565,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         idle_mode = IDLE_BREAK;
                         idle_break_is_long = 1;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_IDLE_COUNT_UP:
@@ -3554,7 +3582,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             clear_overtime_state();
                         }
                         idle_mode = IDLE_COUNT_UP;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_IDLE_CUSTOM:
@@ -3572,7 +3599,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             clear_overtime_state();
                         }
                         idle_mode = IDLE_CUSTOM;
-                        save_settings();
                         refresh_timer_icon_by_state(hwnd);
                         break;
                     case ID_MENU_REPORT:
@@ -3586,7 +3612,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_hMenu = NULL;
                 ui_menu_end();
                 /* Default durations may change the ready view while no clock is running. */
-                if (cmd && IsWindow(hwnd)) {
+                if (cmd && cmd!=ID_MENU_START_CURRENT && cmd!=ID_MENU_STOP &&
+                    cmd!=ID_MENU_COMPLETE_EARLY && IsWindow(hwnd)) {
                     refresh_timer_icon_by_state(hwnd);
                     if (fs_active) fs_refresh();
                 }
@@ -3635,7 +3662,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == ID_FS_REFRESH) { fs_refresh(); return 0; }
             if (wParam == ID_FS_LAYOUT) { KillTimer(hwnd, ID_FS_LAYOUT); fs_build_windows(); return 0; }
             if (wParam == ID_MAIN_DAY_SYNC_TIMER) {
-                refresh_today_count_if_day_changed(hwnd,0);refresh_timer_icon_by_state(hwnd);return 0;
+                stats_start_async_refresh(hwnd);
+                return 0;
             }
             if (wParam == ID_TRAY_RETRY_TIMER) {
                 refresh_timer_icon_by_state(hwnd);return 0;
@@ -3649,6 +3677,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             sr_dismiss(0);
             fs_shutdown();
             KillTimer(hwnd, ID_MAIN_DAY_SYNC_TIMER);
+            stats_shutdown_async();
             tray_cancel_retry(hwnd);
             stop_timer_clock();
             is_paused = 0;
@@ -3660,7 +3689,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             PostQuitMessage(0);
             break;
         case WM_TOAST_NOTIFY:
-            if ((unsigned)lParam == timer_stage_generation && settings.reminder_mode == notification_reminder_mode && notification_handled_generation != timer_stage_generation) {
+            if (!is_paused && (unsigned)lParam == timer_stage_generation && settings.reminder_mode == notification_reminder_mode && notification_handled_generation != timer_stage_generation) {
                 notification_handled_generation = timer_stage_generation;
                 if (settings.reminder_mode == 2) {
                     if (strong_handled_generation != timer_stage_generation) {
@@ -3671,6 +3700,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     ShowCompletionNotification(hwnd, (int)wParam);
             }
             return 0;
+        case WM_STATS_SCAN_DONE:
+            stats_handle_scan_done(hwnd, (StatsScanResult *)lParam);
+            return 0;
         case WM_STATS_READ_FAILED:
             if(stats_read_warning==1)MessageBoxW(hwnd,L"统计暂时无法完整读取，已保留上次有效显示。请检查数据文件是否被占用。",L"统计读取失败",MB_OK|MB_ICONERROR);
             return 0;
@@ -3678,9 +3710,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             MessageBoxW(hwnd,wParam?L"设置已保存，备份更新失败。可用恢复文件已保留。":L"已读取可用配置，但文件恢复未完整完成。可用恢复文件已保留。",L"配置恢复提示",MB_OK|MB_ICONWARNING);
             return 0;
         case WM_STATS_SAVE_FAILED:
+            if (wParam) {
+                MessageBoxW(hwnd,L"OneDrive 暂不可写。本次完成记录已保存在本机，每 30 秒及下次启动时重试。请勿重复补记。",L"统计待同步",MB_OK|MB_ICONINFORMATION);
+                return 0;
+            }
             MessageBoxW(hwnd, L"本次番茄统计保存失败，请检查数据目录；可通过修改今日番茄数修正。", L"统计保存失败", MB_OK | MB_ICONERROR);
             return 0;
         case WM_SETTINGS_SAVE_FAILED:
+            if (wParam) {
+                MessageBoxW(hwnd,L"OneDrive 配置已变化或暂不可读，未覆盖它。本次设置另存为数据目录内的 *.conflict.json。请同步完成后重新打开番茄钟。",L"保留了两份配置",MB_OK|MB_ICONWARNING);
+                return 0;
+            }
             MessageBoxW(hwnd,
                 L"配置保存失败。请检查当前数据目录是否可写、磁盘空间是否充足，或 OneDrive 是否可用。",
                 L"保存失败", MB_OK | MB_ICONERROR);
@@ -3703,7 +3743,12 @@ static int extract_json_int(const char* buf, const char* key, int defaultValue) 
     return pos && settings_json_number(&pos, &value) ? value : defaultValue;
 }
 
-static int read_settings_json_buffer(char *buf,size_t size) { return config_recover_read(buf,size); }
+static int read_settings_json_buffer(char *buf,size_t size) {
+    if (!adopting_directory) return config_recover_read(buf,size);
+    if (!adoption_config[0] || strlen(adoption_config)>=size) return 0;
+    strcpy(buf,adoption_config);
+    return 1;
+}
 
 void load_settings() {
     if (g_settings_lock_ready) EnterCriticalSection(&g_settings_file_lock);
@@ -3723,6 +3768,7 @@ void load_settings() {
     settings.default_break_is_long = 0;
     settings.enable_pomodoro_count = 1;
     settings.enable_overtime_count_up = 1;
+    settings.no_idle = 0;
     settings.enable_micro_break = 0;
     settings.micro_break_interval_minutes = 15;
     settings.micro_break_duration_minutes = 1;
@@ -3745,7 +3791,10 @@ void load_settings() {
 
     {
         char buf[8192] = {0};
+        preferences_saved=0;
+        config_baseline("");
         if (read_settings_json_buffer(buf, sizeof(buf))) {
+            config_baseline(buf);
             settings.long_pomodoro_duration = extract_json_int(buf, "\"long_pomodoro_duration\"",
                 extract_json_int(buf, "\"pomodoro_duration\"", settings.long_pomodoro_duration));
             settings.short_pomodoro_duration = extract_json_int(buf, "\"short_pomodoro_duration\"", settings.short_pomodoro_duration);
@@ -3768,6 +3817,7 @@ void load_settings() {
             settings.enable_micro_break = extract_json_int(buf, "\"enable_micro_break\"", 0);
             settings.micro_break_interval_minutes = extract_json_int(buf, "\"micro_break_interval_minutes\"", 15);
             settings.micro_break_duration_minutes = extract_json_int(buf, "\"micro_break_duration_minutes\"", 1);
+            settings.no_idle = !!extract_json_int(buf, "\"no_idle\"", 0);
             settings.enable_overtime_count_up = extract_json_int(buf, "\"enable_overtime_count_up\"", settings.enable_overtime_count_up);
             {
                 int i;
@@ -3797,13 +3847,13 @@ void load_settings() {
         }
     }
 
-    settings.long_pomodoro_duration = clamp_int(settings.long_pomodoro_duration, 1, 720);
-    settings.short_pomodoro_duration = clamp_int(settings.short_pomodoro_duration, 1, 720);
+    settings.long_pomodoro_duration = clamp_int(settings.long_pomodoro_duration, 1, MAX_TIMER_MINUTES);
+    settings.short_pomodoro_duration = clamp_int(settings.short_pomodoro_duration, 1, MAX_TIMER_MINUTES);
     settings.long_pomodoro_count = clamp_int(settings.long_pomodoro_count, 1, 12);
-    settings.short_break_duration = clamp_int(settings.short_break_duration, 1, 60);
-    settings.long_break_duration = clamp_int(settings.long_break_duration, 1, 120);
-    settings.custom_duration = clamp_int(settings.custom_duration, 1, 720);
-    settings.adjust_block_minutes = clamp_int(settings.adjust_block_minutes, 1, 120);
+    settings.short_break_duration = clamp_int(settings.short_break_duration, 1, MAX_TIMER_MINUTES);
+    settings.long_break_duration = clamp_int(settings.long_break_duration, 1, MAX_TIMER_MINUTES);
+    settings.custom_duration = clamp_int(settings.custom_duration, 1, MAX_TIMER_MINUTES);
+    settings.adjust_block_minutes = clamp_int(settings.adjust_block_minutes, 1, MAX_TIMER_MINUTES);
     settings.enable_toast_auto_collapse = !!settings.enable_toast_auto_collapse;
     settings.enable_clock_sound = settings.enable_clock_sound ? 1 : 0;
     settings.enable_completion_sound = settings.enable_completion_sound ? 1 : 0;
@@ -3813,10 +3863,10 @@ void load_settings() {
     settings.enable_pomodoro_count = settings.enable_pomodoro_count ? 1 : 0;
     settings.enable_overtime_count_up = settings.enable_overtime_count_up ? 1 : 0;
     settings.enable_repeat_reminder = !!settings.enable_repeat_reminder;
-    settings.repeat_reminder_interval_minutes = clamp_int(settings.repeat_reminder_interval_minutes, 1, 720);
+    settings.repeat_reminder_interval_minutes = clamp_int(settings.repeat_reminder_interval_minutes, 1, INT_MAX);
     settings.enable_micro_break = settings.enable_micro_break ? 1 : 0;
-    settings.micro_break_interval_minutes = clamp_int(settings.micro_break_interval_minutes, 1, 720);
-    settings.micro_break_duration_minutes = clamp_int(settings.micro_break_duration_minutes, 1, 60);
+    settings.micro_break_interval_minutes = clamp_int(settings.micro_break_interval_minutes, 1, MAX_TIMER_MINUTES);
+    settings.micro_break_duration_minutes = clamp_int(settings.micro_break_duration_minutes, 1, MAX_TIMER_MINUTES);
     pomodoro_count = clamp_int(pomodoro_count, 0, 9999);
     if (idle_mode != IDLE_POMODORO && idle_mode != IDLE_BREAK && idle_mode != IDLE_CUSTOM && idle_mode != IDLE_COUNT_UP) {
         idle_mode = IDLE_POMODORO;
@@ -3824,6 +3874,10 @@ void load_settings() {
     idle_pomodoro_is_long = idle_pomodoro_is_long ? 1 : 0;
     idle_break_is_long = idle_break_is_long ? 1 : 0;
 
+    if (loaded_config[0] && !config_warning) {
+        persisted_preferences=settings;
+        preferences_saved=1;
+    }
     if (g_settings_lock_ready) LeaveCriticalSection(&g_settings_file_lock);
 }
 
@@ -3835,15 +3889,22 @@ int save_settings(void) {
 
     if (g_settings_lock_ready) EnterCriticalSection(&g_settings_file_lock);
 
+    int same_path = !_wcsicmp(loaded_config_path,g_settings_path);
+    if (same_path && preferences_saved && !memcmp(&persisted_preferences,&settings,sizeof(settings)) &&
+        config_matches(g_settings_path,loaded_config) && config_matches(g_settings_bak_path,loaded_config)) {
+        if (g_settings_lock_ready) LeaveCriticalSection(&g_settings_file_lock);
+        return 1;
+    }
+    int conflict=0;
     wchar_t staged[MAX_PATH]={0};
     FILE* fp=GetTempFileNameW(g_data_dir,L"pmc",0,staged)?_wfopen(staged,L"wb"):NULL;
     if (fp) {
-        writeOk = fprintf(fp, "{\"pomodoro_duration\":%d,\"long_pomodoro_duration\":%d,\"long_pomodoro_count\":%d,\"short_pomodoro_duration\":%d,\"short_break_duration\":%d,\"long_break_duration\":%d,\"custom_duration\":%d,\"adjust_block_minutes\":%d,\"enable_toast_auto_collapse\":%d,\"enable_clock_sound\":%d,\"enable_completion_sound\":%d,\"reminder_mode\":%d,\"default_pomodoro_is_long\":%d,\"default_break_is_long\":%d,\"enable_pomodoro_count\":%d,\"enable_overtime_count_up\":%d,\"pomodoro_count\":%d,\"idle_mode\":%d,\"idle_pomodoro_is_long\":%d,\"idle_break_is_long\":%d,\"fullscreen_focus_color\":%d,\"fullscreen_break_color\":%d,\"fullscreen_count_up_color\":%d,\"fullscreen_custom_color\":%d,\"fullscreen_overtime_color\":%d,\"fullscreen_signature_color\":%d,\"fullscreen_focus_scale\":%d,\"fullscreen_break_scale\":%d,\"fullscreen_count_up_scale\":%d,\"fullscreen_custom_scale\":%d,\"fullscreen_overtime_scale\":%d,\"fullscreen_signature_scale\":%d,\"fullscreen_show_text\":%d,\"fullscreen_show_signature\":%d,\"fullscreen_show_mouse_tips\":%d",
+        writeOk = fprintf(fp, "{\"pomodoro_duration\":%d,\"long_pomodoro_duration\":%d,\"long_pomodoro_count\":%d,\"short_pomodoro_duration\":%d,\"short_break_duration\":%d,\"long_break_duration\":%d,\"custom_duration\":%d,\"adjust_block_minutes\":%d,\"enable_toast_auto_collapse\":%d,\"enable_clock_sound\":%d,\"enable_completion_sound\":%d,\"reminder_mode\":%d,\"default_pomodoro_is_long\":%d,\"default_break_is_long\":%d,\"enable_pomodoro_count\":%d,\"enable_overtime_count_up\":%d,\"pomodoro_count\":0,\"fullscreen_focus_color\":%d,\"fullscreen_break_color\":%d,\"fullscreen_count_up_color\":%d,\"fullscreen_custom_color\":%d,\"fullscreen_overtime_color\":%d,\"fullscreen_signature_color\":%d,\"fullscreen_focus_scale\":%d,\"fullscreen_break_scale\":%d,\"fullscreen_count_up_scale\":%d,\"fullscreen_custom_scale\":%d,\"fullscreen_overtime_scale\":%d,\"fullscreen_signature_scale\":%d,\"fullscreen_show_text\":%d,\"fullscreen_show_signature\":%d,\"fullscreen_show_mouse_tips\":%d",
             longDuration, longDuration, settings.long_pomodoro_count, settings.short_pomodoro_duration,
             settings.short_break_duration, settings.long_break_duration, settings.custom_duration,
             settings.adjust_block_minutes, settings.enable_toast_auto_collapse, settings.enable_clock_sound,
             settings.enable_completion_sound, settings.reminder_mode, settings.default_pomodoro_is_long,
-            settings.default_break_is_long, settings.enable_pomodoro_count, settings.enable_overtime_count_up, pomodoro_count, (int)idle_mode, idle_pomodoro_is_long, idle_break_is_long,
+            settings.default_break_is_long, settings.enable_pomodoro_count, settings.enable_overtime_count_up,
             settings.fullscreen_colors[0], settings.fullscreen_colors[1], settings.fullscreen_colors[2],
             settings.fullscreen_colors[3], settings.fullscreen_colors[4], settings.fullscreen_colors[5],
             settings.fullscreen_scales[0], settings.fullscreen_scales[1], settings.fullscreen_scales[2],
@@ -3859,7 +3920,7 @@ int save_settings(void) {
                           settings_json_write_string(fp, settings.fullscreen_fonts[i]);
             }
         }
-        if (writeOk) writeOk = fprintf(fp, ",\"enable_repeat_reminder\":%d,\"repeat_reminder_interval_minutes\":%d", settings.enable_repeat_reminder, settings.repeat_reminder_interval_minutes) >= 0;
+        if (writeOk) writeOk = fprintf(fp, ",\"no_idle\":%d,\"enable_repeat_reminder\":%d,\"repeat_reminder_interval_minutes\":%d", settings.no_idle, settings.enable_repeat_reminder, settings.repeat_reminder_interval_minutes) >= 0;
         if (writeOk) writeOk = fprintf(fp, ",\"fullscreen_signature\":") >= 0 &&
                                settings_json_write_string(fp, settings.fullscreen_signature) &&
                                fputc('}', fp) != EOF;
@@ -3868,9 +3929,30 @@ int save_settings(void) {
         if (fclose(fp) != 0) writeOk = 0;
 
         if(writeOk){char bytes[8192];
-            if(config_read_valid(staged,bytes,sizeof(bytes)) && config_write_atomic(g_settings_tmp_path,bytes)){
+            int valid=config_read_valid(staged,bytes,sizeof(bytes));
+            if (valid && same_path && g_data_location_mode==DATA_LOC_ONEDRIVE) {
+                DWORD attr=GetFileAttributesW(g_settings_path);
+                int missing=attr==INVALID_FILE_ATTRIBUTES && GetLastError()==ERROR_FILE_NOT_FOUND;
+                if ((missing && loaded_config[0] && !config_matches(g_settings_bak_path,loaded_config) &&
+                     !config_matches(g_settings_tmp_path,loaded_config)) ||
+                    (!missing && (!loaded_config[0] || !config_matches(g_settings_path,loaded_config)))) {
+                    // Keep both versions. Do not publish stale preferences to the shared primary.
+                    wchar_t recovery[MAX_PATH];
+                    if (swprintf(recovery,MAX_PATH,L"%ls.conflict.json",staged)>0 &&
+                        MoveFileExW(staged,recovery,MOVEFILE_WRITE_THROUGH)) {
+                        conflict=1;
+                        staged[0]=0;
+                    }
+                    valid=0;
+                }
+            }
+            if(valid && config_write_atomic(g_settings_tmp_path,bytes)){
                 saved=config_write_atomic(g_settings_path,bytes);
-                if(saved){int backup=config_write_atomic(g_settings_bak_path,bytes);
+                if(saved){
+                    config_baseline(bytes);
+                    persisted_preferences=settings;
+                    preferences_saved=1;
+                    int backup=config_write_atomic(g_settings_bak_path,bytes);
                     if(backup&&config_matches(g_settings_path,bytes)&&config_matches(g_settings_bak_path,bytes)){
                         if(config_matches(g_settings_tmp_path,bytes))DeleteFileW(g_settings_tmp_path);config_warning=0;
                     }else config_warn(1);
@@ -3885,7 +3967,7 @@ int save_settings(void) {
     if (!saved) {
         OutputDebugStringA("Failed to save pomodoro_settings.json\n");
         if (g_main_hwnd) {
-            PostMessageW(g_main_hwnd, WM_SETTINGS_SAVE_FAILED, 0, 0);
+            PostMessageW(g_main_hwnd, WM_SETTINGS_SAVE_FAILED, conflict, 0);
         } else {
             MessageBoxW(NULL,
                 L"配置保存失败。请检查数据目录写入权限、磁盘空间或 OneDrive 状态。",
@@ -3932,6 +4014,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
     InitializeCriticalSection(&g_settings_file_lock);
     g_settings_lock_ready = 1;
     load_data_location_from_registry();
+    flush_cloud_credits();
     load_settings_preserving_runtime();
     pomodoro_count = get_today_count_from_storage();
     refresh_today_count_if_day_changed(NULL, 1);
@@ -3988,6 +4071,18 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
     if (!strcmp(lpCmdLine, "--tray-drag-log")) td_open_log();
     if (!td_start(hwnd)) {
         MessageBoxW(hwnd, L"无法启用托盘拖动全屏。仍可通过中键或全屏菜单操作。", L"番茄钟", MB_OK | MB_ICONWARNING);
+    }
+
+    if (g_data_location_mode==DATA_LOC_DEFAULT && !directory_has_data_files(g_data_dir)) {
+        wchar_t cloud[MAX_PATH];
+        if (resolve_data_dir_for_mode(DATA_LOC_ONEDRIVE,NULL,cloud,MAX_PATH) &&
+            directory_has_data_files(cloud) && probe_existing_data(cloud)) {
+            if (switch_data_location(hwnd,DATA_LOC_ONEDRIVE,NULL)) {
+                idle_pomodoro_is_long=settings.default_pomodoro_is_long;
+                idle_break_is_long=settings.default_break_is_long;
+                refresh_timer_icon_by_state(hwnd);
+            }
+        }
     }
 
     // Main message loop

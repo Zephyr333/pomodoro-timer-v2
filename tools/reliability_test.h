@@ -80,13 +80,19 @@ static void test_reliability(void) {
     consistency_reset();start_timer(g_main_hwnd,0,TIMER_COUNT_UP);timer_last_tick=GetTickCount64()-650;choose_menu(ID_MENU_PAUSE_RESUME);CHECK(timer_remainder_ms>=650,"count-up retains fractional active time");choose_menu(ID_MENU_PAUSE_RESUME);timer_last_tick=GetTickCount64()-1100;timer_sync_clock(g_main_hwnd);CHECK(remaining_seconds>=1,"count-up accumulates integer seconds from fractional timeline");
     choose_menu(ID_MENU_PAUSE_RESUME);consistency_input(2);CHECK(!timer_remainder_ms&&remaining_seconds==120,"explicit timer correction resets fractional remainder");
     timer_remainder_ms=700;remaining_seconds=120;choose_menu(ID_MENU_PLUS_5_MIN);CHECK(timer_remainder_ms==700,"unclamped step preserves fractional progress");
-    consistency_reset();start_timer(g_main_hwnd,1,TIMER_CUSTOM);consistency_clock();timer_remainder_ms=700;remaining_seconds=60;choose_menu(ID_MENU_PLUS_5_MIN);CHECK(!timer_remainder_ms&&remaining_seconds==60,"clamped step sets exact boundary without old remainder");
+    consistency_reset();start_timer(g_main_hwnd,1,TIMER_CUSTOM);consistency_clock();timer_remainder_ms=700;remaining_seconds=60;choose_menu(ID_MENU_PLUS_5_MIN);CHECK(timer_remainder_ms==700&&remaining_seconds==60+settings.adjust_block_minutes*60,"step extends past configured duration");
     timer_remainder_ms=700;start_timer(g_main_hwnd,2,TIMER_CUSTOM);CHECK(!timer_remainder_ms,"new timing segment does not inherit previous fractional time");
     consistency_reset();reliability_icon_sheet();CHECK(!wcscmp(fs_color_names[3],L"自定义计时")&&!wcscmp(fs_color_names[4],L"超时正计时"),"preview categories have full names");choose_menu(0);
     HWND first=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"old work",WS_POPUP|WS_VISIBLE,0,0,120,90,NULL,NULL,GetModuleHandleW(NULL),NULL);
     HWND other=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"new work",WS_POPUP|WS_VISIBLE,160,0,120,90,NULL,NULL,GetModuleHandleW(NULL),NULL);reliability_new_work=other;
     SetActiveWindow(first);SetFocus(first);settings.reminder_mode=2;start_timer(g_main_hwnd,0,TIMER_CUSTOM);consistency_clock();timer_advance_seconds(g_main_hwnd,0);pump(20);
-    HWND alert=sr.items[0].window;SetActiveWindow(other);SetFocus(other);SendMessageW(alert,WM_MOUSEACTIVATE,(WPARAM)alert,MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN));SetActiveWindow(alert);SetFocus(alert);SendMessageW(alert,WM_LBUTTONDOWN,0,0);SendMessageW(alert,WM_LBUTTONUP,0,0);CHECK(GetFocus()==other,"mouse activation before dismiss restores latest work instead of stale original");
+    HWND alert=sr.items[0].window;
+    CHECK(alert && GetFocus()==first && (GetWindowLongPtrW(alert,GWL_EXSTYLE)&WS_EX_NOACTIVATE),"strong reminder never activates on show");
+    SetActiveWindow(other);SetFocus(other);
+    CHECK(SendMessageW(alert,WM_MOUSEACTIVATE,(WPARAM)alert,MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN))==MA_NOACTIVATE,
+        "reminder consumes mouse without taking focus");
+    SendMessageW(alert,WM_LBUTTONDOWN,0,0);SendMessageW(alert,WM_LBUTTONUP,0,0);
+    CHECK(GetFocus()==other && !sr_active(),"dismiss preserves latest work");
     consistency_reset();settings.reminder_mode=0;fs_show_all();
     for(i=0;i<2;++i)for(j=0;j<4;++j){SetActiveWindow(first);SetFocus(first);reliability_editor_case=j;SetTimer(NULL,0,50,reliability_editor_tick);if(i)fs_show_signature(g_main_hwnd);else fs_show_color(g_main_hwnd,0);CHECK(GetFocus()==(j==1||j==2 ? other : first),"editor close preserves original/latest work and preview return does not overwrite it with first fullscreen");}
     DestroyWindow(other);DestroyWindow(first);

@@ -137,8 +137,8 @@ static void test_repeat_snapshot(void) {
     CHECK(is_paused && repeat_reminder.armed && snapshot_retry == SNAPSHOT_RETRY_CLOCK,
         "clock failure alone does not prevent restoring the background reminder");
     test_resume_fail = 0; timer_primary_action(g_main_hwnd); consistency_clock();
-    CHECK(!snapshot_valid && repeat_reminder.armed && repeat_reminder.due == deadline,
-        "successful clock retry preserves an already running reminder deadline");
+    CHECK(!snapshot_valid && repeat_reminder.armed && repeat_reminder.due >= deadline && !repeat_reminder.frozen,
+        "clock retry resumes a frozen reminder deadline");
     consistency_reset(); snapshot_clear();
 }
 
@@ -205,9 +205,13 @@ static void test_repeat_reminder(void) {
         if(input==3)SendMessageW(sr.items[0].window,WM_CLOSE,0,0);
         CHECK(!sr_active() && repeat_reminder.armed,"strong manual close schedules repeat");
         timer_pause_toggle(g_main_hwnd);
-        CHECK(is_paused && repeat_reminder.armed,"overtime pause preserves repeat wait");
+        CHECK(is_paused && repeat_reminder.frozen,"overtime pause freezes repeat wait");
+        int sounds = test_one_shot_sound_count;
+        repeat_reminder_tick(repeat_reminder.due + 600000);
+        CHECK(!sr_active() && !g_hToastWnd && sounds == test_one_shot_sound_count,"late ticks remain silent while paused");
+        ULONGLONG expected = GetTickCount64() + repeat_reminder.remaining_ms;
         timer_primary_action(g_main_hwnd);consistency_clock();
-        CHECK(!is_paused && repeat_reminder.armed,"overtime resume preserves repeat wait");
+        CHECK(!is_paused && repeat_reminder.armed && !repeat_reminder.frozen && repeat_reminder.due >= expected,"overtime resume preserves repeat wait");
         repeat_reminder_tick(repeat_reminder.due);
         CHECK(sr_active() && !repeat_reminder.armed,"strong reminder can redisplay in same stage");
         SendMessageW(sr.items[0].window,WM_RBUTTONUP,0,0);
@@ -220,6 +224,7 @@ static void test_repeat_reminder(void) {
     CHECK(repeat_reminder.armed,"system popup close also arms repeat");
     ULONGLONG deadline=repeat_reminder.due;
     timer_apply_live_preferences();CHECK(repeat_reminder.due==deadline,"unrelated preference refresh does not delay reminder");
+    CHECK(save_settings(),"create preferences explicitly before locking");
     HANDLE locked=CreateFileW(g_settings_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     CHECK(locked!=INVALID_HANDLE_VALUE,"settings lock fixture created");
     if(locked!=INVALID_HANDLE_VALUE){choose_menu(ID_MENU_REPEAT_REMINDER);CloseHandle(locked);}

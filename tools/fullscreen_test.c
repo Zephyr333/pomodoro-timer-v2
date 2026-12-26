@@ -24,9 +24,11 @@ static BOOL WINAPI test_shell_notify(DWORD message,PNOTIFYICONDATAW data) {
 }
 #define Shell_NotifyIconW test_shell_notify
 static HWND test_timer_owner;
+static int test_clock_restarts;
 static int test_timer_tracking,test_resume_fail,test_repeat_timer_fail;
 static unsigned test_main_timers;
 static UINT_PTR WINAPI test_set_timer(HWND owner,UINT_PTR id,UINT interval,TIMERPROC proc) {
+    if(id==4005) ++test_clock_restarts;
     if(test_resume_fail&&id==4005)return 0;
     if(test_repeat_timer_fail&&id==4009)return 0;
     UINT_PTR result=SetTimer(owner,id,interval,proc);
@@ -146,7 +148,12 @@ static BOOL WINAPI test_track_popup_menu(HMENU menu, UINT flags, int x, int y, i
       HMENU reminder=GetSubMenu(menu,9);
       CHECK(!!(GetMenuState(reminder,ID_MENU_REPEAT_REMINDER,MF_BYCOMMAND)&MF_CHECKED)==!!settings.enable_repeat_reminder,"repeat switch checkmark follows preference");
     }
-    CHECK(GetMenuItemCount(session) == 4 && GetMenuItemID(session,2)==0 && GetMenuItemID(session,3)==ID_MENU_RESTORE_SNAPSHOT, "snapshot follows pause and separator in session menu");
+    int extra = timer_can_complete_early();
+    CHECK(GetMenuItemCount(session) == 4 + extra && GetMenuItemID(session,2+extra)==0 &&
+        GetMenuItemID(session,3+extra)==ID_MENU_RESTORE_SNAPSHOT, "snapshot follows pause and separator in session menu");
+    CHECK((GetMenuItemID(session,1)==ID_MENU_COMPLETE_EARLY)==extra, "early completion only during active focus");
+    CHECK(!!(GetMenuState(GetSubMenu(menu,10),ID_MENU_NO_IDLE,MF_BYCOMMAND)&MF_CHECKED)==!!settings.no_idle,
+        "no idle checkmark follows preference");
     CHECK(!!(GetMenuState(session,ID_MENU_RESTORE_SNAPSHOT,MF_BYCOMMAND)&MF_GRAYED)==!snapshot_valid,"snapshot availability follows undo validity");
     { int commands[]={ID_MENU_IDLE_POMODORO,ID_MENU_IDLE_SHORT_POMODORO,ID_MENU_IDLE_SHORT_BREAK,ID_MENU_IDLE_LONG_BREAK,ID_MENU_IDLE_COUNT_UP,ID_MENU_IDLE_CUSTOM};
       int n;HMENU idle=GetSubMenu(menu,2);
@@ -218,6 +225,7 @@ static void choose_menu(int command) {
     menu_request = 0;
 }
 
+static int direct_observe, direct_ready_frames, direct_frames;
 static LRESULT CALLBACK trace_window_messages(int code, WPARAM sent, LPARAM value) {
     if (code >= 0) {
         CWPSTRUCT *message = (CWPSTRUCT *)value;
@@ -227,6 +235,10 @@ static LRESULT CALLBACK trace_window_messages(int code, WPARAM sent, LPARAM valu
             (message->message==WM_COMMAND || message->message==WM_CLOSE || message->message==WM_DESTROY))
             printf("Visual main input: message=0x%04X command=%llu\n",message->message,(unsigned long long)message->wParam);
         if (!wcscmp(name, L"PomodoroFullscreen")) {
+            if (direct_observe && message->message == WM_PAINT) {
+                ++direct_frames;
+                if (timer_ui_is_ready() || wcsstr(fs_view.status,L"未开始")) ++direct_ready_frames;
+            }
             if (message->message == WM_CREATE) ++overlay_created;
             if (message->message == WM_DESTROY) ++overlay_destroyed;
         }
@@ -522,7 +534,7 @@ static BOOL CALLBACK exercise_signature(HWND dialog, LPARAM unused) {
         CHECK(!wcscmp(fs_view.signature_font, L"Microsoft YaHei UI"), "fullscreen preview uses draft signature font");
         CHECK(fs_view.signature_scale == 120, "fullscreen preview uses draft signature scale");
     }
-    if (before_count) CHECK(fs_count == before_count && fs_windows[0] == before_window, "preview preserves selected screens and windows");
+    if (before_count) CHECK(fs_count >= before_count && fs_windows[0] == before_window, "all-screen preview preserves existing windows");
     if (fs_count) {
         capture_window(fs_windows[0], L"signature-fullscreen.bmp");
         {
@@ -539,6 +551,7 @@ static BOOL CALLBACK exercise_signature(HWND dialog, LPARAM unused) {
         SendMessageW(fs_windows[0], WM_KEYDOWN, VK_ESCAPE, 0);
     }
     CHECK(!fs_preview_active && IsWindowVisible(dialog), "Escape returns to editor");
+    CHECK(fs_count==before_count && (!before_count || fs_windows[0]==before_window),"preview restores original screen selection");
     {
         RECT preview_rect = {0};
         SendMessageW(GetDlgItem(dialog, IDC_FS_SIGNATURE_PREVIEW), EM_GETRECT, 0, (LPARAM)&preview_rect);
@@ -770,6 +783,7 @@ static void test_reminder_menu(void) {
 #include "resume_test.h"
 #include "repeat_reminder_test.h"
 #include "snapshot_test.h"
+#include "stats_v312_test.h"
 
 int wmain(int argc, wchar_t **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -782,7 +796,7 @@ int wmain(int argc, wchar_t **argv) {
     HANDLE old_dpi;
     HHOOK trace_hook;
     HDESK test_desktop = NULL;
-    int repeat_reminder_only=0, snapshot_only=0;
+    int repeat_reminder_only=0, snapshot_only=0, stats_bench=0, stats_v312_only=0;
     int interactive = 0, stress = 0, ui_copy_only = 0, ready_only = 0, ux_only = 0, flexible_only = 0, micro_preview_only = 0, surface_only = 0, click_only = 0, wait_overtime_only = 0, strong_only = 0, reminder_menu_only = 0, consistency_only = 0, reliability_only = 0, tray_layout_only = 0, visual_only = 0, repair_only = 0, resume_only=0, harden_only=0, seal_only=0, guard_live=-1, focus_live=0;
     if (argc < 2 || wcsncmp(argv[1], L"tools\\.fullscreen-test\\", 23) != 0 || wcsstr(argv[1], L"..")) {
         /* Require the script's relative output path, not a personal data path. */
@@ -809,6 +823,8 @@ int wmain(int argc, wchar_t **argv) {
         if(!wcscmp(argv[i],L"--seal-only"))seal_only=1;
         if(!wcscmp(argv[i],L"--harden-only"))harden_only=1;
         if(!wcscmp(argv[i],L"--snapshot-only"))snapshot_only=1;
+        if(!wcscmp(argv[i],L"--stats-bench"))stats_bench=1;
+        if(!wcscmp(argv[i],L"--stats-v312-only"))stats_v312_only=1;
         if(!wcscmp(argv[i],L"--repeat-reminder-only"))repeat_reminder_only=1;
         if(!wcscmp(argv[i],L"--resume-only"))resume_only=1;
         if(!wcscmp(argv[i],L"--guard-live")&&i+1<argc)guard_live=_wtoi(argv[++i]);
@@ -843,6 +859,9 @@ int wmain(int argc, wchar_t **argv) {
         DestroyMenu(probe);
     }
     GetFullPathNameW(argv[1], MAX_PATH, g_data_dir, NULL);
+    swprintf(test_app_dir, MAX_PATH, L"%ls\\app", g_data_dir);
+    CreateDirectoryW(test_app_dir, NULL);
+    wcscpy(test_machine_fingerprint, L"TEST-MACHINE-PRIMARY");
     build_data_file_paths();
     InitializeCriticalSection(&g_settings_file_lock); g_settings_lock_ready = 1;
     load_settings();
@@ -855,8 +874,8 @@ int wmain(int argc, wchar_t **argv) {
     trace_hook = SetWindowsHookExW(WH_CALLWNDPROC, trace_window_messages, NULL, GetCurrentThreadId());
     CHECK(trace_hook != NULL, "window lifecycle observer installed");
 
-    if (snapshot_only || repeat_reminder_only || ui_copy_only || ready_only || ux_only || flexible_only || micro_preview_only || surface_only || click_only || wait_overtime_only || strong_only || reminder_menu_only || consistency_only || reliability_only || tray_layout_only || visual_only || repair_only || resume_only || harden_only || seal_only || guard_live>=0 || focus_live) {
-        if(snapshot_only)test_snapshot();else if(repeat_reminder_only)test_repeat_reminder();else if(resume_only)test_resume();else if(harden_only)test_harden();else if(guard_live>=0)test_guard_live(guard_live); else if(focus_live)test_focus_live(); else if(seal_only)test_seal_fixes(); else if(repair_only)test_gui_repairs(); else if(visual_only){visual_live_desktop=interactive;test_visual_stability();} else if(tray_layout_only){TimerSettings saved=settings;consistency_reset();reliability_icon_sheet();settings=saved;printf("TRAY_LAYOUT_TEST: %s (%d failures)\n",failures ? "FAIL" : "PASS",failures);} else if (reliability_only) test_reliability(); else if (consistency_only) test_session_consistency(); else if (reminder_menu_only) test_reminder_menu(); else if (strong_only) test_strong_reminder(); else if (wait_overtime_only) test_micro_wait_overtime(); else if (click_only) test_fullscreen_clicks(); else if (surface_only) test_surface_bugs(); else if (micro_preview_only) test_micro_preview(); else if (flexible_only) test_flexible_controls(); else if (ux_only) test_ux_consistency(); else if (ready_only) test_ready_states(); else test_ui_copy();
+    if (stats_bench || stats_v312_only || snapshot_only || repeat_reminder_only || ui_copy_only || ready_only || ux_only || flexible_only || micro_preview_only || surface_only || click_only || wait_overtime_only || strong_only || reminder_menu_only || consistency_only || reliability_only || tray_layout_only || visual_only || repair_only || resume_only || harden_only || seal_only || guard_live>=0 || focus_live) {
+        if(stats_bench)test_stats_bench();else if(stats_v312_only)test_stats_v312();else if(snapshot_only)test_snapshot();else if(repeat_reminder_only)test_repeat_reminder();else if(resume_only)test_resume();else if(harden_only)test_harden();else if(guard_live>=0)test_guard_live(guard_live); else if(focus_live)test_focus_live(); else if(seal_only)test_seal_fixes(); else if(repair_only)test_gui_repairs(); else if(visual_only){visual_live_desktop=interactive;test_visual_stability();} else if(tray_layout_only){TimerSettings saved=settings;consistency_reset();reliability_icon_sheet();settings=saved;printf("TRAY_LAYOUT_TEST: %s (%d failures)\n",failures ? "FAIL" : "PASS",failures);} else if (reliability_only) test_reliability(); else if (consistency_only) test_session_consistency(); else if (reminder_menu_only) test_reminder_menu(); else if (strong_only) test_strong_reminder(); else if (wait_overtime_only) test_micro_wait_overtime(); else if (click_only) test_fullscreen_clicks(); else if (surface_only) test_surface_bugs(); else if (micro_preview_only) test_micro_preview(); else if (flexible_only) test_flexible_controls(); else if (ux_only) test_ux_consistency(); else if (ready_only) test_ready_states(); else test_ui_copy();
         if (trace_hook) UnhookWindowsHookEx(trace_hook);
         DestroyWindow(g_main_hwnd);
         if (test_desktop) CloseDesktop(test_desktop);

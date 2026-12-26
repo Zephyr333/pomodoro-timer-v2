@@ -18,7 +18,7 @@ static void sr_track_focus(HWND candidate) {
     sr.foreground=context.foreground;sr.focus=context.focus;
 }
 static void sr_mouse_hint(wchar_t *out, size_t capacity) {
-    swprintf(out,capacity,L"左键 / 中键 / Esc：关闭提醒　右键：%ls",timer_ui_primary_label());
+    swprintf(out,capacity,L"左键 / 中键：关闭提醒　右键：%ls",timer_ui_primary_label());
 }
 static HWND sr_bottom_window(void) {
     HWND bottom=NULL,w;size_t i;
@@ -66,7 +66,7 @@ static void sr_dismiss(int restore) {
     fs_maintain_layer(1);
     sr.foreground=NULL;sr.focus=NULL;
     SetCursor(LoadCursor(NULL,IDC_ARROW));
-    if(restore && (owned || current==g_main_hwnd || !IsWindow(current))) {
+    if(restore && owned) {
         UiFocusReturn context={foreground,focus};ui_focus_restore(context,NULL);
     }
 }
@@ -94,7 +94,7 @@ static LRESULT CALLBACK StrongReminderWndProc(HWND window,UINT message,WPARAM wP
     switch(message) {
         case WM_PAINT:sr_paint(window);return 0;
         case WM_ERASEBKGND:return 1;
-        case WM_MOUSEACTIVATE:sr_track_focus(ui_foreground());return MA_ACTIVATE;
+        case WM_MOUSEACTIVATE:sr_track_focus(ui_foreground());return MA_NOACTIVATE;
         case WM_ACTIVATE:
             if(LOWORD(wParam)!=WA_INACTIVE)sr_track_focus((HWND)lParam);
             break;
@@ -143,7 +143,7 @@ static int sr_start(void) {
     for(i=0;i<online.count;++i) {
         FullscreenMonitor *monitor=&online.items[i];RECT r=monitor->info.rcMonitor;
         if(!sr_selected(monitor->identity)) continue;
-        HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,wc.lpszClassName,L"到点提醒",WS_POPUP,
+        HWND window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"到点提醒",WS_POPUP,
             r.left,r.top,r.right-r.left,r.bottom-r.top,NULL,NULL,wc.hInstance,NULL);
         if(!window) { failed=1;break; }
         sr.items[sr.count].window=window;sr.items[sr.count].monitor=*monitor;++sr.count;
@@ -152,18 +152,17 @@ static int sr_start(void) {
     }
     fs_leave_dpi(dpi);
     if(failed || !sr.count || !fs_guard_timer_active || !fs_taskbar_available || fs_taskbar_stopping || !fs_foreground_hook || !fs_show_hook || !fs_reorder_hook || !SetTimer(g_main_hwnd,ID_STRONG_REMINDER_TIMER,100,NULL)) { sr_dismiss(1);return 0; }
-    fs_maintain_layer(1);SetForegroundWindow(sr.items[0].window);SetFocus(sr.items[0].window);
+    fs_maintain_layer(1);
     return 1;
 }
 static void sr_reconcile_monitors(const FullscreenMonitors *list) {
-    FullscreenMonitors online=*list;size_t i=0,j;HANDLE dpi;int lost_focus=0;
+    FullscreenMonitors online=*list;size_t i=0,j;HANDLE dpi;
     if(!sr.active) return;
-    HWND before=GetForegroundWindow();sr.focus_reconciling=1;
+    sr.focus_reconciling=1;
     dpi=fs_enter_dpi();
     while(i<sr.count) {
         for(j=0;j<online.count;++j) if(!wcscmp(sr.items[i].monitor.identity,online.items[j].identity)) break;
         if(j==online.count) {
-            if(before==sr.items[i].window) lost_focus=1;
             sr_release_buffer(i);DestroyWindow(sr.items[i].window);
             memmove(sr.items+i,sr.items+i+1,(sr.count-i-1)*sizeof(sr.items[0]));--sr.count;continue;
         }
@@ -176,11 +175,7 @@ static void sr_reconcile_monitors(const FullscreenMonitors *list) {
     fs_leave_dpi(dpi);sr.focus_reconciling=0;
     fs_maintain_layer(1);
     if(!sr.count) sr_dismiss(1);
-    else {
-        sr_maintain_layer();
-        HWND current=GetForegroundWindow();
-        if(lost_focus && (!IsWindow(current)||current==g_main_hwnd||sr_owns_foreground(current))){SetForegroundWindow(sr.items[0].window);SetFocus(sr.items[0].window);}
-    }
+    else sr_maintain_layer();
 }
 static void sr_reconcile(void) {
     FullscreenMonitors list;if(sr.active && fs_get_monitors(&list)) sr_reconcile_monitors(&list);

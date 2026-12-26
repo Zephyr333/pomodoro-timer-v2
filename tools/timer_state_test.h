@@ -43,10 +43,11 @@ static void test_timer_states(void) {
     timer_test_reset();
 
     start_timer(g_main_hwnd, 45, TIMER_SHORT_POMODORO);
-    CHECK(timer_setting_locked(ID_MENU_ENABLE_MICRO_BREAK) && timer_setting_locked(ID_MENU_ENABLE_OVERTIME), "focus locks its current rules");
+    CHECK(!timer_setting_locked(ID_MENU_ENABLE_MICRO_BREAK) && !timer_setting_locked(ID_MENU_ENABLE_OVERTIME), "future rules editable during focus");
     CHECK(!timer_setting_locked(ID_MENU_SET_POMODORO_DURATION) && !timer_setting_locked(ID_MENU_SET_TIME_BLOCK), "future duration and step size remain editable");
     choose_menu(ID_MENU_ENABLE_MICRO_BREAK);
-    CHECK(settings.enable_micro_break == 1, "command cannot bypass a disabled focus preference");
+    CHECK(!settings.enable_micro_break && micro.interval_seconds==900, "preference changes leave current micro interval intact");
+    choose_menu(ID_MENU_ENABLE_MICRO_BREAK);
     timer_advance_seconds(g_main_hwnd, 15 * 60 + 120);
     CHECK(micro.phase == MICRO_WAIT_START && is_overtime && overtime_seconds == 120, "elapsed time splits at 30 then counts independent waiting overtime");
     CHECK(micro.frozen_seconds == 30 * 60 && (micro.frozen_seconds == micro.base_seconds - micro.interval_seconds), "waiting retains original tick identity and frozen time");
@@ -93,7 +94,7 @@ static void test_timer_states(void) {
     start_timer(g_main_hwnd, 50, TIMER_LONG_POMODORO);
     timer_advance_seconds(g_main_hwnd, 15 * 60);
     CHECK(micro.phase == MICRO_WAIT_START && !is_running && remaining_seconds == 35 * 60, "50-minute first tick is 35 with overtime off");
-    CHECK(timer_setting_locked(ID_MENU_SET_LONG_POMODORO_COUNT) && timer_setting_locked(ID_MENU_RESET_DEFAULTS), "waiting preserves active settings locks");
+    CHECK(!timer_setting_locked(ID_MENU_SET_LONG_POMODORO_COUNT) && !timer_setting_locked(ID_MENU_RESET_DEFAULTS), "waiting allows editing future preferences");
     fs_read_view(&view);
     CHECK(!wcscmp(view.time, L"01:00") && !wcscmp(view.status, L"微休息 · 未开始"), "non-overtime waiting remains visible");
     timer_primary_action(g_main_hwnd);
@@ -127,9 +128,14 @@ static void test_timer_states(void) {
     timer_test_reset();
     start_timer(g_main_hwnd, 45, TIMER_SHORT_POMODORO);
     remaining_seconds = 30 * 60 + 1;
+    int previous_io=test_io_active;
+    test_io_active=1;
+    int prior_messages=test_message_count;
     timer_input_case = 2;
     SetTimer(NULL, 0, 50, timer_test_input_tick);
     choose_menu(ID_MENU_SET_TIME);
+    CHECK(test_message_count==prior_messages+1,"stale input reports one phase change warning");
+    test_io_active=previous_io;
     CHECK(micro.phase == MICRO_WAIT_START && remaining_seconds == 30 * 60, "input opened before a tick cannot edit the new waiting phase");
     timer_test_reset();
     start_timer(g_main_hwnd, 15, TIMER_SHORT_POMODORO);
@@ -152,13 +158,15 @@ static void test_timer_states(void) {
             TimerMode next = timer_next_mode(sources[i]);
             is_paused = 1; stop_timer_clock();
             timer_primary_action(g_main_hwnd);
-            CHECK(current_timer_mode == next && is_running && !is_overtime, "paused overtime click advances in one action");
+            CHECK(is_running && is_overtime, "first click resumes paused overtime");
+            timer_primary_action(g_main_hwnd);
+            CHECK(current_timer_mode == next && is_running && !is_overtime, "second click advances running overtime");
         }
     }
     timer_test_reset();
     start_timer(g_main_hwnd, 5, TIMER_SHORT_BREAK);
     CHECK(!timer_setting_locked(ID_MENU_ENABLE_MICRO_BREAK) && !timer_setting_locked(ID_MENU_ENABLE_POMODORO_COUNT) &&
-        !timer_setting_locked(ID_MENU_SET_LONG_POMODORO_COUNT) && timer_setting_locked(ID_MENU_ENABLE_OVERTIME), "ordinary break locks only relevant rules");
+        !timer_setting_locked(ID_MENU_SET_LONG_POMODORO_COUNT) && !timer_setting_locked(ID_MENU_ENABLE_OVERTIME), "ordinary break allows future overtime preference changes");
     timer_test_reset();
     start_timer(g_main_hwnd, 5, TIMER_CUSTOM);
     CHECK(!timer_setting_locked(ID_MENU_ENABLE_MICRO_BREAK) && !timer_setting_locked(ID_MENU_ENABLE_POMODORO_COUNT), "custom does not lock irrelevant settings");
@@ -167,7 +175,7 @@ static void test_timer_states(void) {
     start_timer(g_main_hwnd, 0, TIMER_COUNT_UP);
     int threshold = (settings.short_pomodoro_duration*60);
     settings.short_pomodoro_duration += 1;
-    CHECK(timer_setting_locked(ID_MENU_ENABLE_POMODORO_COUNT) && !timer_setting_locked(ID_MENU_ENABLE_OVERTIME) && (settings.short_pomodoro_duration*60) == threshold, "count-up keeps its captured threshold while defaults are editable");
+    CHECK(!timer_setting_locked(ID_MENU_ENABLE_POMODORO_COUNT) && !timer_setting_locked(ID_MENU_ENABLE_OVERTIME) && settings.short_pomodoro_duration*60 == threshold+60, "independent count-up permits editing future defaults");
     remaining_seconds = 0;
     choose_menu(ID_MENU_PAUSE_RESUME);
     timer_primary_action(g_main_hwnd);
@@ -226,7 +234,8 @@ static void test_timer_states(void) {
     choose_menu(ID_MENU_REMINDER_OFF); /* turn popup off */
     CHECK(!settings.reminder_mode && !g_hToastWnd && micro.phase == MICRO_WAIT_START, "disabling popup does not advance pending micro");
     choose_menu(ID_MENU_REMINDER_POPUP); /* turn popup on */
-    CHECK(g_hToastWnd && micro.phase == MICRO_WAIT_START, "re-enabling popup restores current pending action");
+    CHECK(!g_hToastWnd && micro.phase == MICRO_WAIT_START, "switching style does not replay a notification");
+    ShowCompletionNotification(g_main_hwnd,TIMER_MICRO_BREAK);
     SendMessageW(g_hToastWnd, WM_COMMAND, MAKEWPARAM(ID_TOAST_CLOSE, BN_CLICKED), 0);
     CHECK(!g_hToastWnd && micro.phase == MICRO_WAIT_START, "closing popup keeps the waiting state");
     timer_test_reset();
@@ -241,7 +250,7 @@ static void test_timer_states(void) {
     CHECK(settings.enable_micro_break && settings.micro_break_interval_minutes == 12 && settings.micro_break_duration_minutes == 2, "micro settings survive actual save and reload");
     write_test_json(g_settings_path, "{\"pomodoro_duration\":42,\"pomodoro_count\":3,\"micro_break_interval_minutes\":0,\"micro_break_duration_minutes\":999}");
     load_settings();
-    CHECK(!settings.enable_micro_break && settings.micro_break_interval_minutes == 1 && settings.micro_break_duration_minutes == 60, "invalid micro durations are bounded in the loader");
+    CHECK(!settings.enable_micro_break && settings.micro_break_interval_minutes == 1 && settings.micro_break_duration_minutes == 999, "interval stays positive and long durations survive reload");
     write_test_json(g_settings_path, "{\"pomodoro_duration\":42,\"pomodoro_count\":3}");
     load_settings();
     CHECK(!settings.enable_micro_break && settings.micro_break_interval_minutes == 15 && settings.micro_break_duration_minutes == 1, "legacy micro defaults are off 15 and 1 minute");

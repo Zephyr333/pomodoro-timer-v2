@@ -1050,7 +1050,10 @@ static int fs_add_screen(const FullscreenMonitor *item) {
     /* Preserve both strong reminders and this application's operation windows
        before revealing the new normal fullscreen layer. */
     fs_enforce_topmost();
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+    // SW_SHOWNOACTIVATE may raise a topmost window on first show. Preserve the
+    // ordering just established below operation windows and reminders.
+    SetWindowPos(window,NULL,0,0,0,0,SWP_SHOWWINDOW|SWP_NOZORDER|SWP_NOACTIVATE|
+                 SWP_NOMOVE|SWP_NOSIZE|SWP_NOOWNERZORDER);
     InvalidateRect(window, NULL, FALSE);
     UpdateWindow(window);
     fs_maintain_layer(1);

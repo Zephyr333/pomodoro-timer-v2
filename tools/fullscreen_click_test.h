@@ -3,7 +3,57 @@ static void click_check_teardown(void) {
     CHECK(!fs_active && !fs_count && !fs_windows,"last-screen exit fully clears overlay selection");
     CHECK(!fs_foreground_hook && !fs_show_hook && !fs_hidden_count && !fs_hud_visible,"last-screen exit clears guards hidden windows and mouse HUD");
 }
+static void check_direct_transitions(void) {
+    TimerSettings original=settings;
+    int stub=test_notify_stub, silent=test_silent_sound;
+    test_notify_stub=test_silent_sound=1;
+    settings.no_idle=1;
+    settings.reminder_mode=settings.enable_pomodoro_count=settings.enable_micro_break=0;
+    settings.enable_clock_sound=1;
+    settings.default_pomodoro_is_long=settings.default_break_is_long=0;
+    timer_test_reset();
+    start_timer(g_main_hwnd,45,TIMER_SHORT_POMODORO);
+    fs_show_all();
+    if (fs_count) {
+        for (int i=0;i<6;i++) {
+            TimerMode before=current_timer_mode;
+            TimerMode target=before==TIMER_SHORT_POMODORO ? TIMER_SHORT_BREAK : TIMER_SHORT_POMODORO;
+            unsigned stage=timer_stage_generation;
+            int calls=test_notify_calls, starts=test_clock_restarts;
+            direct_ready_frames=direct_frames=0;
+            direct_observe=1;
+            if (i==2) choose_menu(ID_MENU_COMPLETE_EARLY);
+            else if (i==4) SendMessageW(g_main_hwnd,WM_USER+1,1,WM_LBUTTONUP);
+            else SendMessageW(fs_windows[0],WM_RBUTTONUP,0,0);
+            direct_observe=0;
+            printf("DIRECT: step=%d screens=%zu ready=%d paints=%d tray=%d restarts=%d\n",i,fs_count,
+                direct_ready_frames,direct_frames,test_notify_calls-calls,test_clock_restarts-starts);
+            CHECK(is_running && current_timer_mode==target && !wcscmp(fs_view.status,timer_mode_name(target)),
+                  "every click immediately shows the running destination");
+            CHECK(!direct_ready_frames && direct_frames==(int)fs_count,"one destination paint per display with no ready frame");
+            CHECK(timer_stage_generation==stage+1 && test_notify_calls==calls+1,"one stage transition and tray publish");
+            CHECK(test_clock_restarts==starts && timer_clock_id && g_clock_loop_playing,"running clock stays active");
+            CHECK(i==2 ? !snapshot_valid : snapshot_valid && timer_snapshot.mode==before,"undo records only the running source unless settled");
+        }
+        settings.enable_micro_break=1;
+        settings.micro_break_interval_minutes=15;
+        start_timer(g_main_hwnd,45,TIMER_SHORT_POMODORO);
+        timer_advance_seconds(g_main_hwnd,900);
+        timer_primary_action(g_main_hwnd);
+        fs_refresh();
+        direct_ready_frames=direct_frames=0;
+        direct_observe=1;
+        SendMessageW(fs_windows[0],WM_RBUTTONUP,0,0);
+        direct_observe=0;
+        CHECK(!direct_ready_frames && direct_frames==(int)fs_count && remaining_seconds==1800 &&
+              current_timer_mode==TIMER_SHORT_POMODORO && is_running,"micro returns directly to frozen focus");
+    } else CHECK(0,"direct transition requires a native fullscreen");
+    fs_exit();timer_test_reset();
+    test_notify_stub=stub;test_silent_sound=silent;settings=original;
+}
+
 static void test_fullscreen_clicks(void) {
+    check_direct_transitions();
     TimerSettings saved=settings;
     FullscreenMonitors online;
     wchar_t hint[192];

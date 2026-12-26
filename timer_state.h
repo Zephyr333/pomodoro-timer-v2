@@ -40,7 +40,7 @@ static int timer_correct_today_count(HWND hwnd, int count) {
         if(stats_has_read_error()){stats_suppress_read_warning();MessageBoxW(hwnd,L"统计无法完整读取，本次数量修改未应用，原统计数据未改动。",L"统计读取失败",MB_OK|MB_ICONERROR);}
         else MessageBoxW(hwnd,L"今日统计同步失败，数量修改未应用。",L"错误",MB_OK|MB_ICONERROR); return 0;
     }
-    pomodoro_count = count; stats_needs_refresh=0; save_settings();
+    pomodoro_count = count; stats_needs_refresh=0;
     if (g_hHeatmapWnd) InvalidateRect(g_hHeatmapWnd,NULL,TRUE);
     refresh_timer_icon_by_state(hwnd); return 1;
 }
@@ -107,24 +107,32 @@ static void timer_begin_micro_wait(HWND hwnd) {
     timer_notify(hwnd, TIMER_MICRO_BREAK);
 }
 
-static void timer_finish_countdown(HWND hwnd) {
+static void timer_credit_focus(HWND hwnd, TimerMode source) {
+    if (!is_pomodoro_mode(source) || !timer_effective_count()) return;
+    int count = source == TIMER_LONG_POMODORO ?
+        (session_rules.valid ? session_rules.long_count : settings.long_pomodoro_count) : 1;
+    if (!record_completed_pomodoros(count) && !stats_fallback_credit(count)) {
+        stats_suppress_read_warning();
+        PostMessageW(hwnd,WM_STATS_SAVE_FAILED,0,0);
+    }
+    int value;
+    if (stats_try_today(&value)) {
+        pomodoro_count = value;
+        stats_needs_refresh = 0;
+    }
+}
+
+static void timer_settle(HWND hwnd, int early) {
     snapshot_clear();
     TimerMode source = current_timer_mode;
-    int use_overtime = timer_effective_overtime();
+    int use_overtime = !early && timer_effective_overtime();
     ++timer_stage_generation; repeat_reminder_cancel(); sr_validate();
     close_toast_notification_if_open();
     stop_clock_loop_sound();
     if (source == TIMER_MICRO_BREAK) {
         micro.phase = MICRO_WAIT_RESUME;
     } else {
-        if (is_pomodoro_mode(source) && timer_effective_count()) {
-            int count = source == TIMER_LONG_POMODORO ? (session_rules.valid ? session_rules.long_count : settings.long_pomodoro_count) : 1;
-            int committed=record_completed_pomodoros(count);
-            if(!committed)committed=stats_fallback_credit(count);
-            if(!committed){stats_suppress_read_warning();PostMessageW(hwnd,WM_STATS_SAVE_FAILED,0,0);}
-            int value;if(stats_try_today(&value)){pomodoro_count=value;stats_needs_refresh=0;}
-
-        }
+        timer_credit_focus(hwnd,source);
         set_idle_mode_after_manual_stop();
         clear_micro_state();
         completed_pending_mode = source;
@@ -145,8 +153,44 @@ static void timer_finish_countdown(HWND hwnd) {
             if (fs_active) fs_refresh();
         }
     }
-    save_settings();
-    timer_notify(hwnd, source);
+    if (!early) timer_notify(hwnd, source);
+}
+
+static void timer_finish_countdown(HWND hwnd) { timer_settle(hwnd, 0); }
+
+static int timer_can_complete_early(void) {
+    return (is_running || is_paused) && !is_overtime && micro.phase == MICRO_NONE &&
+        is_pomodoro_mode(current_timer_mode) && remaining_seconds > 0;
+}
+
+static void timer_complete_early(HWND hwnd, unsigned stage) {
+    timer_sync_clock(hwnd);
+    if (stage != timer_stage_generation || !timer_can_complete_early()) return;
+    if (settings.no_idle) {
+        // Credit the original rules before replacing them. Never publish a ready break.
+        snapshot_clear();
+        timer_credit_focus(hwnd,current_timer_mode);
+        start_mode_from_menu_core(hwnd,get_default_break_mode());
+        return;
+    }
+    remaining_seconds = 0;
+    timer_settle(hwnd, 1);
+    refresh_timer_icon_by_state(hwnd);
+    if (fs_active) fs_refresh();
+}
+
+static int timer_can_advance_directly(void) {
+    return settings.no_idle && is_running && !is_overtime &&
+        (is_pomodoro_mode(current_timer_mode) || current_timer_mode == TIMER_SHORT_BREAK ||
+         current_timer_mode == TIMER_LONG_BREAK || current_timer_mode == TIMER_MICRO_BREAK);
+}
+
+static int tray_accept_click(ULONGLONG now) {
+    static ULONGLONG last;
+    // Suppress duplicate shell callbacks, but keep deliberate fast switches responsive.
+    if (last && now - last < (timer_can_advance_directly() ? 50u : 300u)) return 0;
+    last = now;
+    return 1;
 }
 
 static int timer_saturating_add(int value, int delta) {
@@ -171,10 +215,11 @@ static void timer_advance_seconds(HWND hwnd, int elapsed) {
         }
         int ordinal = 0, boundary = 0;
         if (is_pomodoro_mode(current_timer_mode) && micro.source != TIMER_NONE && micro.interval_seconds > 0) {
-            LONGLONG total = micro.base_seconds;
-            LONGLONG candidate = total >= remaining_seconds ? (total - remaining_seconds) / micro.interval_seconds + 1 : 1;
-            LONGLONG tick = total - candidate * micro.interval_seconds;
-            /* Crossing is strict: resuming or manually setting exactly on a tick does not trigger. */
+            // Largest tick strictly below remaining time, even above the initial duration.
+            LONGLONG top = (LONGLONG)remaining_seconds - 1;
+            LONGLONG offset = (top - micro.base_seconds) % micro.interval_seconds;
+            if (offset < 0) offset += micro.interval_seconds;
+            LONGLONG tick = top - offset;
             if (tick > 0 && tick < remaining_seconds) { boundary = (int)tick; ordinal = 1; }
         }
         int distance = remaining_seconds - boundary;
@@ -215,22 +260,20 @@ static void timer_start_micro(HWND hwnd) {
     is_running = 1;
     launch_timer_clock(hwnd);
     refresh_timer_icon_by_state(hwnd);
+    if (fs_active) fs_refresh();
 }
 
 static void timer_restore_focus(HWND hwnd) {
-    stop_timer_clock();
     clear_overtime_state();
     close_toast_notification_if_open();
     current_timer_mode = micro.source;
     remaining_seconds = micro.frozen_seconds;
-    timer_remainder_ms=0;
     micro.phase = MICRO_NONE;
     ++timer_stage_generation; repeat_reminder_cancel(); sr_validate();
     fs_completed_mode = TIMER_NONE;
-    is_paused = 0;
-    is_running = 1;
-    launch_timer_clock(hwnd);
+    begin_segment_clock(hwnd);
     refresh_timer_icon_by_state(hwnd);
+    if (fs_active) fs_refresh();
 }
 
 static void timer_select_idle(void) {
@@ -277,15 +320,29 @@ static void timer_stop_action(HWND hwnd) {
         clear_count_up_state(); clear_micro_state(); completed_pending_mode = TIMER_NONE;
         close_toast_notification_if_open(); ++timer_stage_generation; repeat_reminder_cancel(); sr_validate();
     }
-    save_settings(); refresh_timer_icon_by_state(hwnd);
+    refresh_timer_icon_by_state(hwnd);
     if (fs_active) fs_refresh();
 }
 
 static void timer_pause_toggle(HWND hwnd) {
     timer_sync_clock(hwnd);if(!timer_ui_can_pause())return;
-    sr_dismiss(1);
-    if(is_paused){is_paused=0;is_running=1;if(launch_timer_clock(hwnd))snapshot_resume_succeeded();}
-    else if(is_running){stop_timer_clock();is_paused=1;}
+    if (is_paused) {
+        is_paused = 0;
+        is_running = 1;
+        if (launch_timer_clock(hwnd)) {
+            snapshot_resume_succeeded();
+            repeat_reminder_thaw(GetTickCount64());
+        }
+    } else if (is_running) {
+        stop_timer_clock();
+        is_paused = 1;
+        if (is_overtime) {
+            notification_handled_generation = timer_stage_generation;
+            repeat_reminder_freeze(GetTickCount64());
+            sr_dismiss(0);
+            close_toast_notification_if_open();
+        }
+    }
     refresh_timer_icon_by_state(hwnd);if(fs_active)fs_refresh();
 }
 
@@ -301,7 +358,15 @@ static void timer_primary_action_core(HWND hwnd) {
         }
         return;
     }
-    if (is_running || is_paused) { timer_stop_action(hwnd); return; }
+    if (is_running) {
+        if (!timer_can_advance_directly())
+            timer_stop_action(hwnd);
+        else if (current_timer_mode == TIMER_MICRO_BREAK)
+            timer_restore_focus(hwnd);
+        else
+            start_mode_from_menu_core(hwnd, timer_next_mode(current_timer_mode));
+        return;
+    }
     if (micro.phase == MICRO_WAIT_START) timer_start_micro(hwnd);
     else if (micro.phase == MICRO_WAIT_RESUME) timer_restore_focus(hwnd);
     else start_current_idle_mode(hwnd);

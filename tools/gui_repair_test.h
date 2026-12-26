@@ -13,7 +13,8 @@ static void repair_layering(void) {
     FullscreenMonitors online;CHECK(fs_get_monitors(&online)&&online.count>0,"monitor inventory for auxiliary windows");
     start_timer(g_main_hwnd,45,TIMER_SHORT_POMODORO);consistency_clock();fs_show_all();
     int seconds=remaining_seconds,counts=pomodoro_count;unsigned generation=timer_stage_generation;
-    HWND input=CreateDialogW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_INPUT),g_main_hwnd,InputDlgProc);
+    IntegerInputContext args={L"测试时长",L"分钟",45,1,MAX_TIMER_MINUTES,45};
+    HWND input=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_INPUT),g_main_hwnd,InputDlgProc,(LPARAM)&args);
     repair_watch[0]=input;repair_layer_violations=0;test_repair_z_tracking=1;ShowWindow(input,SW_SHOW);SetActiveWindow(input);SetFocus(GetDlgItem(input,IDC_INPUT_EDIT));
     ShowHeatmapWindow(g_main_hwnd);repair_watch[1]=g_hHeatmapWnd;
     for(int i=0;i<12;++i){fs_enforce_topmost();pump(10);}

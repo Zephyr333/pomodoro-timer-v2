@@ -91,7 +91,7 @@ static int data_import_transaction(HWND hwnd) {
         else {keep_stage=1;swprintf(message,512,L"导入和恢复未完整完成，请保留以下目录并手动恢复。\n原数据备份:\n%ls\n导入暂存:\n%ls",backup,stage);}
         MessageBoxW(hwnd,message,L"导入失败",MB_OK|MB_ICONERROR);goto finish;
     }
-    repair_settings_recovery_chain();load_settings_preserving_runtime();refresh_today_count_if_day_changed(hwnd,1);load_heatmap_data();
+    repair_settings_recovery_chain();load_settings_preserving_runtime();stats_cache_invalidate();refresh_today_count_if_day_changed(hwnd,1);load_heatmap_data();
     if(g_hHeatmapWnd)InvalidateRect(g_hHeatmapWnd,NULL,TRUE);refresh_timer_icon_by_state(hwnd);
     swprintf(message,512,L"导入完成：成功 %zu/%zu。\n原数据备份:\n%ls",incoming.count,incoming.count,backup);MessageBoxW(hwnd,message,L"导入完成",MB_OK|MB_ICONINFORMATION);ok=1;goto finish;
 cancelled:

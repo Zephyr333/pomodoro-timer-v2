@@ -8,3 +8,6 @@
 tools/zig/
 tools/.fullscreen-test/
 tools/.release-*/
+
+# Portable pending credits after a failed OneDrive write
+PomodoroPending/

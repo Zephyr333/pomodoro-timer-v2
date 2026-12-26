@@ -43,7 +43,8 @@ if ($gcc -and $windres) {
     Write-Host "Using gcc: $gcc"
     Write-Host "Using windres: $windres"
     Remove-Item '.\\pomodoro-timer.exe' -ErrorAction SilentlyContinue
-    & $windres 'pomodoro-timer.rc' -o 'pomodoro-timer_res.o'
+    # windres may split the absolute gcc path at spaces in Program Files.
+    & $windres --preprocessor=gcc --preprocessor-arg=-E --preprocessor-arg=-xc --preprocessor-arg=-DRC_INVOKED 'pomodoro-timer.rc' -o 'pomodoro-timer_res.o'
     if ($LASTEXITCODE -ne 0) { throw 'windres failed' }
     & $gcc -ffunction-sections -fdata-sections -s -o 'pomodoro-timer.exe' 'pomodoro-timer.c' 'pomodoro-timer_res.o' -mwindows -lwinmm -lole32 -lgdi32 -lshell32 -lcomdlg32 '-Wl,--gc-sections' -static-libgcc
     if ($LASTEXITCODE -ne 0) { throw 'gcc failed' }

@@ -24,9 +24,9 @@ static VOID CALLBACK harden_outer(HWND w,UINT m,UINT_PTR id,DWORD t) {
     (void)w;(void)m;(void)t;HWND outer=harden_input(L"长番茄钟时长");if(!outer)return;KillTimer(NULL,id);
     SetTimer(NULL,0,30,harden_inner);choose_menu(ID_MENU_SET_COUNT);
     IntegerInputContext *input=(IntegerInputContext*)GetWindowLongPtrW(outer,DWLP_USER);
-    CHECK(input&&input->minimum==1&&input->maximum==720,"outer dialog keeps its own original range after nested dialog");
-    SetDlgItemTextW(outer,IDC_INPUT_EDIT,L"1000");SendMessageW(outer,WM_COMMAND,IDOK,0);
-    CHECK(IsWindow(outer),"outer rejects 1000 while the inner allows 9999");
+    CHECK(input&&input->minimum==1&&input->maximum==MAX_TIMER_MINUTES,"outer dialog keeps its own original range after nested dialog");
+    SetDlgItemTextW(outer,IDC_INPUT_EDIT,L"0");SendMessageW(outer,WM_COMMAND,IDOK,0);
+    CHECK(IsWindow(outer),"outer rejects zero while the inner allows zero");
     if(harden_outer_close)SendMessageW(outer,WM_CLOSE,0,0);else {SetDlgItemTextW(outer,IDC_INPUT_EDIT,L"700");SendMessageW(outer,WM_COMMAND,IDOK,0);}
 }
 static void harden_inputs(void) {
@@ -109,9 +109,69 @@ static void harden_taskbar(void) {
     if(WaitForSingleObject(child.hProcess,2000)!=WAIT_OBJECT_0){TerminateProcess(child.hProcess,2);CHECK(0,"owned fixture exited gracefully");}
     CloseHandle(child.hThread);CloseHandle(child.hProcess);CloseHandle(entered);test_taskbar_trace=0;
 }
+static DWORD WINAPI unlock_config(LPVOID handle) {
+    Sleep(30);
+    CloseHandle((HANDLE)handle);
+    return 0;
+}
+
+static void harden_cloud(void) {
+    harden_case(L"local");
+    settings.long_pomodoro_duration=48;
+    CHECK(save_settings(),"prepare local settings");
+    harden_today_file(5);
+    wchar_t local[MAX_PATH],cloud[MAX_PATH],config[MAX_PATH],original[MAX_PATH];
+    wcscpy(local,g_settings_path);wcscpy(original,g_data_dir);
+    wcscpy(test_cloud_root,harden_root);
+    join_path(cloud,MAX_PATH,harden_root,L"PomodoroTimer");
+    CreateDirectoryW(cloud,NULL);
+    join_path(config,MAX_PATH,cloud,L"pomodoro_settings.json");
+    write_test_json(config,"broken");
+    CHECK(!switch_data_location(g_main_hwnd,DATA_LOC_ONEDRIVE,NULL) && !_wcsicmp(original,g_data_dir),
+        "broken cloud config cancels without switching");
+    const char *json="{\"pomodoro_duration\":1200,\"pomodoro_count\":0,\"no_idle\":1,\"short_break_duration\":280}";
+    write_test_json(config,json);
+    HANDLE hold=CreateFileW(config,GENERIC_READ,0,NULL,OPEN_EXISTING,0,NULL);
+    CHECK(hold!=INVALID_HANDLE_VALUE && !switch_data_location(g_main_hwnd,DATA_LOC_ONEDRIVE,NULL) &&
+        !_wcsicmp(original,g_data_dir),"locked cloud config never overwritten");
+    CloseHandle(hold);
+    CHECK(switch_data_location(g_main_hwnd,DATA_LOC_ONEDRIVE,NULL) && !_wcsicmp(cloud,g_data_dir) &&
+        config_matches(config,json) && settings.no_idle && settings.long_pomodoro_duration==1200 &&
+        settings.short_break_duration==280 && !pomodoro_count,"adopt cloud without migrating local counts or changing bytes");
+    char bytes[8192];
+    CHECK(config_read_valid(local,bytes,sizeof(bytes)) && extract_json_int(bytes,"\"long_pomodoro_duration\"",0)==48,
+        "original local data retained");
+    harden_today_file(2);
+    CHECK(record_completed_pomodoros(1),"first writer credits one");
+    wchar_t writer[40];wcscpy(writer,cloud_writer);cloud_reset_runtime_state();
+    CHECK(record_completed_pomodoros(1) && !wcscmp(writer,cloud_writer) && get_today_count_from_storage()==4,
+        "same PC restart reuses monthly device log");
+    wchar_t prev_machine[128];wcscpy(prev_machine,test_machine_fingerprint);
+    wcscpy(test_machine_fingerprint,L"TEST-MACHINE-SECONDARY");cloud_reset_runtime_state();
+    CHECK(record_completed_pomodoros(2) && wcscmp(writer,cloud_writer) && get_today_count_from_storage()==6,
+        "distinct device logs aggregate with legacy records");
+    wcscpy(test_machine_fingerprint,prev_machine);cloud_reset_runtime_state();
+    CHECK(sync_today_count_to_target(4) && get_today_count_from_storage()==4,"per writer negative adjustment");
+    test_fail_stats_commit=1;
+    CHECK(record_completed_pomodoros(2) && get_today_count_from_storage()==4,"failed cloud credit queued separately");
+    test_fail_stats_commit=0;
+    CHECK(flush_cloud_credits() && flush_cloud_credits() && get_today_count_from_storage()==6,"retry pending credit exactly once");
+    hold=CreateFileW(config,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    HANDLE worker=CreateThread(NULL,0,unlock_config,hold,0,NULL);
+    settings.no_idle=0;
+    CHECK(worker && save_settings(),"transient sync lock releases before final retry");
+    if (worker) {WaitForSingleObject(worker,1000);CloseHandle(worker);}
+    else CloseHandle(hold);
+    write_test_json(config,json);settings.short_break_duration=1234;
+    CHECK(!save_settings() && config_matches(config,json),"stale preference writer cannot overwrite changed cloud primary");
+    g_data_location_mode=DATA_LOC_DEFAULT;test_cloud_root[0]=0;
+    MSG m;while (PeekMessageW(&m,g_main_hwnd,WM_SETTINGS_SAVE_FAILED,WM_SETTINGS_SAVE_FAILED,PM_REMOVE)) {}
+    while (PeekMessageW(&m,g_main_hwnd,WM_STATS_SAVE_FAILED,WM_STATS_SAVE_FAILED,PM_REMOVE)) {}
+}
+
 static void test_harden(void) {
     TimerSettings saved=settings;wcscpy(harden_root,g_data_dir);test_io_active=test_notify_stub=test_silent_sound=1;
-    harden_inputs();harden_statistics();harden_config();harden_import();harden_taskbar();consistency_reset();
+    harden_cloud();harden_inputs();harden_statistics();harden_config();harden_import();harden_taskbar();consistency_reset();
     settings=saved;wcscpy(g_data_dir,harden_root);build_data_file_paths();test_io_active=test_notify_stub=test_silent_sound=0;
     printf("HARDEN_TEST: %s (%d failures)\n",failures?"FAIL":"PASS",failures);
 }
