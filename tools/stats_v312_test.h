@@ -623,7 +623,7 @@ static void v312_test_device_and_monthly(const wchar_t *root) {
 }
 
 static void v312_test_exceptions_and_dual_delta(const wchar_t *root) {
-    /* 1. Active monthly file temporarily disappears -> fallback created with only 1 new record; gap blocks edit until restored */
+    /* 1. Active monthly file temporarily disappears -> fallback created; gap blocks silent edit, heals on return */
     v312_setup_case(root, L"anomaly_missing", L"appA", L"PC-A");
     CHECK(record_completed_pomodoros(5), "create initial monthly file with 5");
     wchar_t orig[MAX_PATH], parked[MAX_PATH];
@@ -632,13 +632,31 @@ static void v312_test_exceptions_and_dual_delta(const wchar_t *root) {
     CHECK(MoveFileW(orig, parked), "temporarily hid active monthly file");
     CHECK(record_completed_pomodoros(1), "write while monthly file missing creates fallback");
     CHECK(stats_count_matching(g_data_dir, L"pomodoro_log_device_*.csv") == 1, "fallback file created");
-    /* Two scans evict the missing entry from cache, yet unhealed monthly gap MUST still block manual edit. */
+    /* Two scans evict the missing entry from cache, yet unhealed monthly gap MUST still block silent edit. */
     CHECK(get_today_count_from_storage() == 1 && get_today_count_from_storage() == 1, "missing original evicted after two scans");
-    CHECK(!sync_today_count_to_target(2), "manual edit refused while active monthly gap is unhealed");
+    CHECK(!sync_today_count_to_target(2), "direct manual edit refused while active monthly gap is unhealed");
     CHECK(MoveFileW(parked, orig), "restored original monthly file");
     CHECK(get_today_count_from_storage() == 6 && get_today_count_from_storage() == 6,
         "original (5) + fallback (1) = 6 and repeated refresh stays 6");
     CHECK(sync_today_count_to_target(6), "manual edit allowed again after monthly gap heals");
+
+    /* 1a. Permanent missing monthly file: user can cancel (IDNO) or explicitly confirm edit (IDYES) to clear gap */
+    v312_setup_case(root, L"anomaly_gap_confirm", L"appA", L"PC-A");
+    CHECK(record_completed_pomodoros(5), "create initial monthly file for gap confirm");
+    CHECK(stats_find_first_matching(g_data_dir, L"pomodoro_log_device_*.csv", orig), "found active monthly file for gap confirm");
+    swprintf(parked, MAX_PATH, L"%ls\\parked_confirm.csv", root);
+    CHECK(MoveFileW(orig, parked), "removed original monthly file permanently");
+    CHECK(record_completed_pomodoros(1), "fallback created while original missing");
+    CHECK(get_today_count_from_storage() == 1 && get_today_count_from_storage() == 1, "missing entry evicted after two scans (gap confirm)");
+    test_io_yesno_answer = IDNO;
+    CHECK(!timer_correct_today_count(g_main_hwnd, 2) && get_today_count_from_storage() == 1, "user declining gap confirmation keeps count unchanged");
+    CHECK(cloud_has_missing_monthly_gap(g_data_dir), "declining confirmation preserves gap marker");
+    test_io_yesno_answer = IDYES;
+    CHECK(timer_correct_today_count(g_main_hwnd, 2) && get_today_count_from_storage() == 2, "user confirming gap edit clears gap and applies delta");
+    CHECK(!cloud_has_missing_monthly_gap(g_data_dir), "confirming edit clears gap marker");
+    cloud_reset_runtime_state();
+    CHECK(!cloud_has_missing_monthly_gap(g_data_dir) && sync_today_count_to_target(2), "cleared gap persists across restart");
+    test_io_yesno_answer = 0;
 
     /* 1b. Active monthly file exclusively locked -> original untouched, fallback created and reused */
     v312_setup_case(root, L"anomaly_locked", L"appA", L"PC-A");
@@ -788,6 +806,7 @@ static void test_stats_v312(void) {
     test_fail_stats_commit = 0;
     test_stats_read_failure = 0;
     test_stats_now_override = 0;
+    test_io_yesno_answer = 0;
     build_data_file_paths();
     cloud_reset_runtime_state();
     stats_cache_invalidate();

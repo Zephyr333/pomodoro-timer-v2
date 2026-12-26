@@ -108,12 +108,12 @@ static BOOL WINAPI test_visual_foreground(HWND w) {
 #define ShowWindow test_visual_show_window
 #define SetForegroundWindow test_visual_foreground
 #define POMODORO_TEST_IO 1
-static int test_io_active, test_fail_stats_commit, test_message_count;
+static int test_io_active, test_fail_stats_commit, test_message_count, test_io_yesno_answer;
 static wchar_t test_last_message[512];
 static wchar_t test_io_root[MAX_PATH], test_io_folder[MAX_PATH];
 static int WINAPI test_io_message(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags) {
     ++test_message_count;
-    if (test_io_active) { wcsncpy(test_last_message,text,511);test_last_message[511]=0;return (flags & MB_TYPEMASK) == MB_YESNO ? IDYES : IDOK; }
+    if (test_io_active) { wcsncpy(test_last_message,text,511);test_last_message[511]=0;return (flags & MB_TYPEMASK) == MB_YESNO ? (test_io_yesno_answer ? test_io_yesno_answer : IDYES) : IDOK; }
     return MessageBoxW(owner,text,title,flags);
 }
 #define MessageBoxW test_io_message

@@ -1,6 +1,6 @@
 # Windows 多屏全屏遮罩、托盘自愈与 OneDrive 统计工程指南
 
-本文档以 **`pomodoro-timer v3.1.2`** 现行源码为基线，按主题沉淀跨项目可复用的 Win32 工程原则与避坑指南。历史版本的阶段性流水、旧部署记录与旧验收日志请查阅 Git 历史；部署边界以 [AGENTS.md](../AGENTS.md) 为最高准则。
+本文档以 **`pomodoro-timer v3.1.3`** 现行源码为基线，按主题沉淀跨项目可复用的 Win32 工程原则与避坑指南。历史版本的阶段性流水、旧部署记录与旧验收日志请查阅 Git 历史；部署边界以 [AGENTS.md](../AGENTS.md) 为最高准则。
 
 > 与其他桌面工具（如 `Blackout`）的边界：当前番茄钟清单为 `asInvoker`、`uiAccess=false`，不含管理员提权或 WMI/DDC/CI 硬件亮度控制能力，不要把其他项目的权限或亮度逻辑误当作本仓库现行实现。
 
@@ -121,8 +121,8 @@
 - **本机标识 `device.json`**：位于可执行文件同目录（测试中隔离至 `test_app_dir`），不写入 OneDrive，不加入导出/导入/迁移清单，不写注册表。校验 `machine_hash` 与 `install_dir_hash`；文件丢失、损坏、跨机拷贝或复制到另一安装目录均自动分配新 `device_id`。程序目录只读时回退进程内临时 ID，不阻断 OneDrive 写入。
 - **按月独立命名**：完成日志 `pomodoro_log_device_<YYYY-MM>_<device_id>.csv`，修正日志 `pomodoro_log_adjust_<YYYY-MM>_<device_id>.csv`（首次改数才创建）。历史 `pomodoro_log.csv`、旧月归档与 `pomodoro_adjustments.csv` 在 OneDrive 模式下只读，不合并、不重写。
 - **校验续写与身份保留**：续写前及原子替换前两次核对卷号、`FileId`、大小与内容哈希；提交前从同卷暂存句柄记录 `BY_HANDLE_FILE_INFORMATION`，即使 `MoveFileExW` 后遇到瞬时读锁也不把标识置零写入 `device.json`。
-- **异常另写与缺口保护**：原月度日志缺失、独占锁定、内容被外部改动或替换前发生竞态时，**保留原文件不动**，自动创建带随机后缀的独立日志继续写入，原文件同步回来后自动汇总。若因 `ERROR_FILE_NOT_FOUND` 触发另写，将原文件记入 `gap_month` / `gap_file` 并持久化到 `device.json`，直到原文件恢复或跨月前拦住总数改数/清零。
-- **手动改数顺序**：`sync_today_count_to_target()` 严格先刷新补写队列，再 `stats_try_today()` 捕获刚消失的文件，最后 `stats_verify_readable_for_edit()` 检查缺失宽限期、活跃月度缺口及所有可见 CSV 可读性。手动改数与清零保持**差额修正逻辑**（另一台电脑晚同步的独立记录到达后正常累加）。
+- **异常另写与缺口保护**：原月度日志缺失、独占锁定、内容被外部改动或替换前发生竞态时，**保留原文件不动**，自动创建带随机后缀的独立日志继续写入，原文件同步回来后自动汇总。若因 `ERROR_FILE_NOT_FOUND` 触发另写，将原文件记入 `gap_month` / `gap_file` 并持久化到 `device.json`；原文件恢复或跨月时自动清除。手动改数/清零检测到未恢复缺口时弹窗二次确认（默认选“否”保留原值；用户明确点“是”后清除缺口标记并继续写入差额），避免永久丢失文件时把当月改数锁死。
+- **手动改数顺序**：`timer_correct_today_count()` 先处理缺口确认，再由 `sync_today_count_to_target()` 严格先刷新补写队列，再 `stats_try_today()` 捕获刚消失的文件，最后 `stats_verify_readable_for_edit()` 检查缺失宽限期、活跃月度缺口及所有可见 CSV 可读性。手动改数与清零保持**差额修正逻辑**（另一台电脑晚同步的独立记录到达后正常累加）。
 - **离线补写**：OneDrive 目录整体不可写时写入程序旁 `PomodoroPending\*.pending`（含目标目录与原日期），每 30 秒及启动时按唯一名幂等回放并核对内容，跨日补写归入原日期且只计数一次；两处均不可写时明确提示保存失败。
 
 ### 4. 配置恢复链与事务导入（[`config_recovery.h`](../config_recovery.h) / [`import_transaction.h`](../import_transaction.h)）

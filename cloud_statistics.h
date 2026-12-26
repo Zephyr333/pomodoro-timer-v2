@@ -497,7 +497,8 @@ static int cloud_slot_update_from_disk(CloudLogSlot *slot, const char *month, co
     return 1;
 }
 
-static int cloud_has_missing_monthly_gap(const wchar_t *directory) {
+static int cloud_get_missing_monthly_gap(const wchar_t *directory, wchar_t out_file[160]) {
+    if (out_file) out_file[0] = L'\0';
     if (g_data_location_mode != DATA_LOC_ONEDRIVE || _wcsicmp(directory, g_data_dir) != 0) return 0;
     cloud_lock();
     if (!cloud_ensure_state_locked() || !g_cloud_state.gap_file[0]) {
@@ -527,8 +528,23 @@ static int cloud_has_missing_monthly_gap(const wchar_t *directory) {
         cloud_unlock();
         return 0;
     }
+    if (out_file) wcscpy(out_file, wgap);
     cloud_unlock();
     return 1;
+}
+
+static int cloud_has_missing_monthly_gap(const wchar_t *directory) {
+    return cloud_get_missing_monthly_gap(directory, NULL);
+}
+
+static void cloud_clear_missing_monthly_gap(void) {
+    cloud_lock();
+    if (cloud_ensure_state_locked()) {
+        g_cloud_state.gap_month[0] = '\0';
+        g_cloud_state.gap_file[0] = '\0';
+        cloud_save_device_state_locked();
+    }
+    cloud_unlock();
 }
 
 static void cloud_make_filename(int adjustment, const char *month, const char *device_id,

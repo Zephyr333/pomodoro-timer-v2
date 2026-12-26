@@ -36,6 +36,16 @@ static int timer_setting_locked(int command) {
 static int timer_correct_today_count(HWND hwnd, int count) {
     timer_sync_clock(hwnd);
     refresh_today_count_if_day_changed(hwnd, 0);
+    wchar_t gap_file[160] = {0};
+    if (cloud_get_missing_monthly_gap(g_data_dir, gap_file)) {
+        wchar_t prompt[384];
+        swprintf(prompt, 384,
+            L"本月原有日志暂未同步回来（%ls）。\n\n如果确认不再等待该文件，要按当前可见总数继续修改今日番茄数吗？\n\n选择“否”将保留原值，待同步完成后再改。",
+            gap_file);
+        if (MessageBoxW(hwnd, prompt, L"本月日志存在缺口", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return 0;
+        cloud_clear_missing_monthly_gap();
+    }
     if (!sync_today_count_to_target(count)) {
         if(stats_has_read_error()){stats_suppress_read_warning();MessageBoxW(hwnd,L"统计无法完整读取，本次数量修改未应用，原统计数据未改动。",L"统计读取失败",MB_OK|MB_ICONERROR);}
         else MessageBoxW(hwnd,L"今日统计同步失败，数量修改未应用。",L"错误",MB_OK|MB_ICONERROR); return 0;

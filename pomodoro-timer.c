@@ -532,6 +532,8 @@ static int import_data_from_folder(HWND hwnd);
 static void repair_settings_recovery_chain(void);
 static void reset_defaults_keep_data(void);
 static void refresh_timer_icon_by_state(HWND hwnd);
+static int cloud_get_missing_monthly_gap(const wchar_t *directory, wchar_t out_file[160]);
+static void cloud_clear_missing_monthly_gap(void);
 static int flush_cloud_credits(void);
 static int stats_try_today(int *value);
 static int stats_directory_readable(const wchar_t *directory);
@@ -1988,7 +1990,7 @@ INT_PTR CALLBACK AboutDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPa
     switch (uMsg) {
         case WM_INITDIALOG: {
             SetWindowTextW(hwndDlg, L"关于番茄钟");
-            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.1.2");
+            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.1.3");
             SetDlgItemTextW(hwndDlg, 211, L"一个简洁的效率工具");
             SetDlgItemTextW(hwndDlg, 212, L"作者: Ferenc Lutischan");
             SetDlgItemTextW(hwndDlg, IDC_WEBSITE, L"访问项目主页");
