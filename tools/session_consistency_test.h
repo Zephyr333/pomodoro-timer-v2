@@ -39,14 +39,27 @@ static void test_session_consistency(void) {
     wchar_t compact[16];
     timer_tray_value(compact,L"+",INT_MAX);
     CHECK(!wcscmp(compact,L"+68y"),"maximum seconds fit tiny tray icon using compact units");
-    CHECK(!settings.no_idle && tray_accept_click(500) && !tray_accept_click(799) && tray_accept_click(800),
-        "default off; tray filters only rapid repeated clicks");
+    CHECK(!settings.no_idle,"default no_idle is off");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
+    CHECK(is_running,"ready mode rapid tray click 1 starts timer");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
+    CHECK(!is_running,"ready mode rapid tray click 2 stops timer immediately");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
+    CHECK(is_running,"ready mode rapid tray click 3 starts timer immediately");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
+    CHECK(!is_running,"ready mode rapid tray click 4 stops timer immediately");
     choose_menu(ID_MENU_NO_IDLE);load_settings();
     CHECK(settings.no_idle,"no idle persists");
     settings.enable_clock_sound=settings.enable_completion_sound=settings.reminder_mode=0;
     int original_count=get_today_count_from_storage();
     start_mode_from_menu(g_main_hwnd,TIMER_SHORT_POMODORO);consistency_clock();
-    CHECK(!tray_accept_click(825) && tray_accept_click(900),"direct clicks filter duplicates but accept 100ms spacing");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);consistency_clock();
+    CHECK(current_timer_mode==TIMER_SHORT_BREAK && is_running && get_today_count_from_storage()==original_count,
+        "no-idle rapid tray click 1 immediately switches focus to break without credit");
+    SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);consistency_clock();
+    CHECK(current_timer_mode==TIMER_LONG_POMODORO && is_running,
+        "no-idle rapid tray click 2 immediately switches break to default focus");
+    start_mode_from_menu(g_main_hwnd,TIMER_SHORT_POMODORO);consistency_clock();
     timer_primary_action(g_main_hwnd);consistency_clock();
     CHECK(current_timer_mode==TIMER_SHORT_BREAK && is_running && get_today_count_from_storage()==original_count,
         "ordinary end starts break without credit");

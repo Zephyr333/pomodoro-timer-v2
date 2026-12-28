@@ -93,11 +93,9 @@ static void test_tray_drag(void) {
     CHECK(!fs_active && !is_running, "off-monitor release does not fall back to nearest screen");
     td_test_down(tray, origin); td_test_up(origin, 0, 0);
     CHECK(is_running, "ordinary tray click still starts timer");
-    Sleep(310);
     td_test_down(tray, origin); td_test_up(origin, 0, 0);
     CHECK(!is_running, "next ordinary tray click still stops timer");
 
-    Sleep(310);
     /* Rapid consecutive clicks: next DOWN begins before previous UP callback arrives. */
     td_test_down(tray, origin);
     EnterCriticalSection(&td.lock);
@@ -110,22 +108,19 @@ static void test_tray_drag(void) {
     td.gesture.pressed = 0; td.gesture.released = GetTickCount();
     LeaveCriticalSection(&td.lock);
     SendMessageW(g_main_hwnd, WM_USER + 1, nid.uID, WM_LBUTTONUP);
-    CHECK(is_running, "rapid click 2 is filtered");
+    CHECK(!is_running, "rapid click 2 toggles timer to stopped");
     td_test_down(tray, origin);
     EnterCriticalSection(&td.lock);
     td.gesture.pressed = 0; td.gesture.released = GetTickCount();
     LeaveCriticalSection(&td.lock);
     SendMessageW(g_main_hwnd, WM_USER + 1, nid.uID, WM_LBUTTONUP);
-    CHECK(is_running, "rapid click 3 stays filtered");
+    CHECK(is_running, "rapid click 3 toggles timer back to running");
     td_test_down(tray, origin);
     EnterCriticalSection(&td.lock);
     td.gesture.pressed = 0; td.gesture.released = GetTickCount();
     LeaveCriticalSection(&td.lock);
     SendMessageW(g_main_hwnd, WM_USER + 1, nid.uID, WM_LBUTTONUP);
-    CHECK(is_running, "rapid click 4 stays filtered");
-    Sleep(310);
-    td_test_down(tray, origin); td_test_up(origin, 0, 0);
-    CHECK(!is_running,"deliberate click after debounce ends the session");
+    CHECK(!is_running, "rapid click 4 toggles timer back to stopped");
 
     /* Seal regression: another icon initially occupies the pressed position.
        Reordering then moves our icon into it. Neither UP nor a delayed own

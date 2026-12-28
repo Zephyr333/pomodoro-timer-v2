@@ -195,14 +195,6 @@ static int timer_can_advance_directly(void) {
          current_timer_mode == TIMER_LONG_BREAK || current_timer_mode == TIMER_MICRO_BREAK);
 }
 
-static int tray_accept_click(ULONGLONG now) {
-    static ULONGLONG last;
-    // Suppress duplicate shell callbacks, but keep deliberate fast switches responsive.
-    if (last && now - last < (timer_can_advance_directly() ? 50u : 300u)) return 0;
-    last = now;
-    return 1;
-}
-
 static int timer_saturating_add(int value, int delta) {
     return value > INT_MAX - delta ? INT_MAX : value + delta;
 }
