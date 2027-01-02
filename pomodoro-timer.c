@@ -1990,7 +1990,7 @@ INT_PTR CALLBACK AboutDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lPa
     switch (uMsg) {
         case WM_INITDIALOG: {
             SetWindowTextW(hwndDlg, L"关于番茄钟");
-            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.1.4");
+            SetDlgItemTextW(hwndDlg, 210, L"番茄钟计时器 v3.1.5");
             SetDlgItemTextW(hwndDlg, 211, L"一个简洁的效率工具");
             SetDlgItemTextW(hwndDlg, 212, L"作者: Ferenc Lutischan");
             SetDlgItemTextW(hwndDlg, IDC_WEBSITE, L"访问项目主页");
@@ -4068,8 +4068,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
         tray_schedule_retry(hwnd);
     }
 
-    // Show initial icon
-    update_tray_icon(hwnd, L"\u25BA", pomodoro_count, 0);
+    // Show initial icon (skip idle play icon when no_idle will auto-start immediately).
+    if (!settings.no_idle) update_tray_icon(hwnd, L"\u25BA", pomodoro_count, 0);
     if (!strcmp(lpCmdLine, "--tray-drag-log")) td_open_log();
     if (!td_start(hwnd)) {
         MessageBoxW(hwnd, L"无法启用托盘拖动全屏。仍可通过中键或全屏菜单操作。", L"番茄钟", MB_OK | MB_ICONWARNING);
@@ -4086,6 +4086,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
             }
         }
     }
+    timer_apply_startup_state(hwnd);
 
     // Main message loop
     MSG msg;

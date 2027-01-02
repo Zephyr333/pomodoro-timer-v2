@@ -382,4 +382,16 @@ static void timer_primary_action(HWND hwnd) {
     snapshot_end();
 }
 
+static void timer_apply_startup_state(HWND hwnd) {
+    idle_mode = IDLE_POMODORO;
+    idle_pomodoro_is_long = settings.default_pomodoro_is_long;
+    idle_break_is_long = settings.default_break_is_long;
+    if (settings.no_idle) {
+        start_mode_from_menu_core(hwnd, get_default_pomodoro_mode());
+        snapshot_clear();
+    } else {
+        refresh_timer_icon_by_state(hwnd);
+    }
+}
+
 #endif

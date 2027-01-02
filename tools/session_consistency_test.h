@@ -40,6 +40,23 @@ static void test_session_consistency(void) {
     timer_tray_value(compact,L"+",INT_MAX);
     CHECK(!wcscmp(compact,L"+68y"),"maximum seconds fit tiny tray icon using compact units");
     CHECK(!settings.no_idle,"default no_idle is off");
+    consistency_reset();
+    timer_apply_startup_state(g_main_hwnd);
+    CHECK(!is_running && timer_ui_is_ready() && idle_mode==IDLE_POMODORO && !snapshot_valid,
+        "startup with no_idle off remains ready on default pomodoro");
+    settings.no_idle=1;settings.default_pomodoro_is_long=0;
+    timer_apply_startup_state(g_main_hwnd);
+    CHECK(is_running && !is_paused && !is_overtime && current_timer_mode==TIMER_SHORT_POMODORO &&
+        remaining_seconds==settings.short_pomodoro_duration*60 && session_rules.valid && !snapshot_valid && timer_clock_id!=0,
+        "startup with no_idle on auto-starts default short pomodoro");
+    consistency_reset();
+    settings.no_idle=1;settings.default_pomodoro_is_long=1;
+    timer_apply_startup_state(g_main_hwnd);
+    CHECK(is_running && !is_paused && !is_overtime && current_timer_mode==TIMER_LONG_POMODORO &&
+        remaining_seconds==get_long_pomodoro_duration()*60 && session_rules.valid && !snapshot_valid && timer_clock_id!=0,
+        "startup with no_idle on auto-starts default long pomodoro");
+    consistency_reset();
+    settings.no_idle=0;
     SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
     CHECK(is_running,"ready mode rapid tray click 1 starts timer");
     SendMessageW(g_main_hwnd,WM_USER+1,nid.uID,WM_LBUTTONUP);
